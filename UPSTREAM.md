@@ -1,0 +1,20 @@
+# Upstream tracking
+
+Primary upstream: https://github.com/FlashML-org/FreeToken-metal (`main` mirrors it).
+`local` = release v0.0.2 plus the branches below, each cut from that tag. Upstream releases
+are merged in (`git merge --no-ff <tag>`); `local` is never rebased. Tags: `v<base>-local<NN>`.
+
+| Branch | What | Source | Upstream status |
+|---|---|---|---|
+| `topic/simdgroup-flash-prefill` | default flash prefill to simdgroup GEMMs (mpp gives wrong attention on M5 Pro, M6) | FlashML-org/FreeToken-metal@905f4a6a385153ec75a807e88e2be5562583e1a7 (RaunakGengiti2725, PR #38) | open: #38, issue #30; #37 is an alternative fix |
+| `topic/mlx-headers-fallback` | find MLX headers of a system MLX | ours | not submitted |
+| `topic/macports-system-deps` | MLX 0.32.5, Python 3.14, relaxed pins | ours | packaging only, not for upstream |
+
+## MLX 0.32.5 (upstream pins 0.32.3)
+
+Verified on an M5 Pro, macOS 27.3: build, command_graph tests and a Gemma 4 26B-A4B smoke run.
+The full test suite has about 200 failures there with upstream's own pins too.
+Not done from `docs/dev/mlx-internals.md`: the kernels adapted from MLX 0.32.3 (notably
+`affine_slot_qmv.h`) were not re-diffed against 0.32.5, and their comments still name 0.32.3.
+
+Runtime needs `tokenizers` 0.23.x; the 1.0 API is not supported.
