@@ -52,6 +52,10 @@ nanobind_add_module(
 # Includes name their header from kernel/: "moe/moe_lookup.h".
 target_include_directories(_C PRIVATE ${CMAKE_CURRENT_LIST_DIR} ${MLX_INCLUDE_DIRS})
 target_compile_options(_C PRIVATE ${MLX_CXX_FLAGS})
+# Where MLX's headers were at build time: an MLX installed by a system package manager
+# keeps them under its prefix, not inside the Python package.
+list(GET MLX_INCLUDE_DIRS 0 FTMETAL_MLX_INCLUDE_DIR)
+target_compile_definitions(_C PRIVATE FTMETAL_MLX_INCLUDE_DIR="${FTMETAL_MLX_INCLUDE_DIR}")
 # libmlx symbols resolve from the mlx.core module already loaded in the
 # process, so the build env's mlx wheel location never leaks into an rpath.
 target_link_options(_C PRIVATE -undefined dynamic_lookup)

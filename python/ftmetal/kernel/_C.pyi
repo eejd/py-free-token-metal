@@ -453,3 +453,5 @@ def sample_tokens(
     *,
     stream: Stream = None,
 ) -> mx.array: ...
+
+mlx_include_dir: str

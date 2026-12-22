@@ -24,6 +24,7 @@ namespace nb = nanobind;
 using namespace nb::literals;
 
 NB_MODULE(_C, m) {
+  m.attr("mlx_include_dir") = FTMETAL_MLX_INCLUDE_DIR;
   m.doc() = "ftmetal in-place pool primitives";
 
   m.def("init_pool_rows_library", &ftmetal::init_pool_rows_library, "source"_a);
