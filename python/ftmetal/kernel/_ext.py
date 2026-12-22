@@ -21,7 +21,10 @@ from ftmetal.kernel import _C  # noqa: E402
 
 # Runtime Metal compilation has no include path, so a source gets the headers it includes
 # inlined: mlx/... from the mlx wheel, any other path from this package (relative to kernel/).
+# The wheel's own headers, else those the extension was built against (a system MLX).
 MLX_INCLUDE_DIR = Path(mlx.core.__file__).parent / "include"
+if not MLX_INCLUDE_DIR.is_dir():
+    MLX_INCLUDE_DIR = Path(_C.mlx_include_dir)
 INCLUDE_PATTERN = re.compile(r'^#include "([^"]+)"$|^#pragma once$', re.MULTILINE)
 # Compile-time switches of shared headers, from the environment, defined just before the header is
 # inlined. FTMETAL_QMV_HALF_REM=0: affine_slot_qmv.h's matvec off MLX's fast step runs its last
