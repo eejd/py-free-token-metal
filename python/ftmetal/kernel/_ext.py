@@ -5,10 +5,11 @@ import re
 from importlib.metadata import version
 from pathlib import Path
 
-REQUIRED_MLX_VERSION = "0.32.3"
+REQUIRED_MLX_VERSION = "0.32.5"
 KERNEL_DIR = Path(__file__).resolve().parent
 
-if version("mlx") != REQUIRED_MLX_VERSION:
+# A local version label (0.32.5+local01) names the same ABI.
+if version("mlx").partition("+")[0] != REQUIRED_MLX_VERSION:
     raise ImportError(
         f"ftmetal.kernel is built against mlx=={REQUIRED_MLX_VERSION}, found {version('mlx')}"
     )
