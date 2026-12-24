@@ -14,10 +14,11 @@ import mlx.core as mx
 from ftmetal.core import Batch
 from ftmetal.layers.base import BaseOP
 from ftmetal.layers.embedding import Embedding
+from ftmetal.layers.gated_mlp import GATE_UP_PARTS, GatedMLP
 from ftmetal.layers.linear import Linear
 from ftmetal.layers.norm import RMSNorm
 from ftmetal.layers.quantization.moe import ExpertSchemes
-from ftmetal.layers.shared_expert_moe import GATE_UP_PARTS, SharedExpert, SharedExpertMoE
+from ftmetal.layers.shared_expert_moe import SharedExpertMoE
 from ftmetal.models.blocks import BaseLLMModel, embed_input_ids, select_last_rows
 from ftmetal.models.config import ModelConfig, scheme_of, schemes_of
 from ftmetal.models.flint.attention import FlintAttention
@@ -37,9 +38,9 @@ class FlintDecoderLayer(BaseOP):
             o_scheme=scheme_of(config, f"{attn_prefix}.o_proj"),
             dtype=dtype,
         )
-        self.mlp: SharedExpert | SharedExpertMoE
+        self.mlp: GatedMLP | SharedExpertMoE
         if layer_id < config.first_k_dense_replace:
-            self.mlp = SharedExpert(
+            self.mlp = GatedMLP(
                 config.hidden_size,
                 config.intermediate_size,
                 gate_up_schemes=schemes_of(config, mlp_prefix, GATE_UP_PARTS),

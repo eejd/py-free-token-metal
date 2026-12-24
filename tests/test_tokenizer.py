@@ -228,6 +228,26 @@ def test_generation_blocks_render_what_they_enclose(tiny_model_dir: Path) -> Non
     assert manager.render_prompt(tokenize_msg([{"role": "user", "content": "hi"}])) == "hi|"
 
 
+def test_chat_template_in_tokenizer_config_renders_like_transformers(
+    tiny_model_dir: Path,
+) -> None:
+    template_path = tiny_model_dir / "chat_template.jinja"
+    config_path = tiny_model_dir / "tokenizer_config.json"
+    config = json.loads(config_path.read_text()) | {"chat_template": template_path.read_text()}
+    config_path.write_text(json.dumps(config))
+    template_path.unlink()
+    messages: list[dict[str, JsonValue]] = [{"role": "user", "content": "hi"}]
+    expected = AutoTokenizer.from_pretrained(tiny_model_dir).apply_chat_template(
+        messages, tokenize=False, add_generation_prompt=True
+    )
+    assert TokenizeManager(str(tiny_model_dir)).render_prompt(tokenize_msg(messages)) == expected
+    # The file, where there is one, wins over tokenizer_config.json.
+    template_path.write_text("from the file")
+    assert TokenizeManager(str(tiny_model_dir)).render_prompt(tokenize_msg(messages)) == (
+        "from the file"
+    )
+
+
 # (tokenizer.json post-processor, raw prompt, input ids): None keeps the ChatML tokenizer;
 # a post-processor comes with a <bos> special token (id 260) and a Gemma tokenizer config.
 RAW_PROMPT_CASES: list[tuple[str | None, str, list[int]]] = [

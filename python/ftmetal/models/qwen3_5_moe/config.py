@@ -2,7 +2,7 @@
 
 Port of FreeToken models/qwen3_5_moe/config.py. Divergences: reads the checkpoint
 dictionary (text_config or top level) and its MLX scheme map; the vision section is kept raw
-for the tower to parse.
+for the tower to parse; dense Qwen3.5 parses as text only.
 """
 
 from __future__ import annotations
@@ -118,4 +118,27 @@ def parse_config(config: dict[str, object], quant: QuantConfig | None = None) ->
     )
 
 
-__all__ = ["parse_config"]
+def parse_dense_config(config: dict[str, object], quant: QuantConfig | None = None) -> ModelConfig:
+    """A dense Qwen3.5 checkpoint, served as text only: the MoE family's text geometry with a
+    SwiGLU MLP in every layer."""
+    text = config_dict(config, "text_config") or config
+    num_experts = config_optional_int(text, "num_experts") or 0
+    if num_experts > 0:
+        raise ValueError(f"dense Qwen3.5 routes no experts, the checkpoint has {num_experts}")
+    hidden_act = config_str(text, "hidden_act", "silu")
+    if hidden_act != "silu":
+        raise ValueError(f"dense Qwen3.5 hidden_act {hidden_act!r} is not served")
+    if (config_optional_int(text, "intermediate_size") or 0) <= 0:
+        raise ValueError("dense Qwen3.5 needs a positive intermediate_size")
+    num_layers = config_int(text, "num_hidden_layers")
+    types = layer_types(text)
+    if len(types) != num_layers or not set(types) <= {"full_attention", "linear_attention"}:
+        raise ValueError(
+            f"layer_types must name full_attention or linear_attention for all {num_layers} "
+            f"layers, got {types}"
+        )
+    text_only = {key: value for key, value in config.items() if key != "vision_config"}
+    return parse_config(text_only, quant)
+
+
+__all__ = ["parse_config", "parse_dense_config"]

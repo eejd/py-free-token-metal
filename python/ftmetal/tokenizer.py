@@ -187,8 +187,20 @@ class TokenizeManager:
         )
         environment.filters["tojson"] = tojson
         environment.globals["raise_exception"] = raise_exception
-        self.chat_template = environment.from_string((path / CHAT_TEMPLATE_FILE).read_text())
         tokenizer_config = read_json_object(path / TOKENIZER_CONFIG_FILE)
+        # As transformers: chat_template.jinja, else tokenizer_config.json's chat_template (the
+        # Llama 3 conversions store it there).
+        template_path = path / CHAT_TEMPLATE_FILE
+        if template_path.is_file():
+            template = template_path.read_text()
+        else:
+            template = tokenizer_config.get("chat_template")
+            if not isinstance(template, str):
+                raise ValueError(
+                    f"{model_path}: no {CHAT_TEMPLATE_FILE} and no chat_template string in "
+                    f"{TOKENIZER_CONFIG_FILE}"
+                )
+        self.chat_template = environment.from_string(template)
         self.special_tokens: dict[str, str] = {}
         for name in TEMPLATE_SPECIAL_TOKENS:
             token = tokenizer_config.get(name)

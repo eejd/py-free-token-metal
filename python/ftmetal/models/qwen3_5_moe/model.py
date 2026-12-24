@@ -1,11 +1,12 @@
-"""Qwen3.5 / 3.6 hybrid GDN + gated-attention MoE decoder.
+"""Qwen3.5 / 3.6 hybrid GDN + gated-attention decoder, MoE or dense.
 
 Port of FreeToken models/qwen3_5_moe/model.py, with the encode of its
 Qwen3_5MoeForConditionalGeneration. Divergences: the batch flows through forward
 explicitly; norms are plain RMSNorm because the MLX layout stores the (1 + w) shift; each
 Linear takes its scheme from the checkpoint's quantization map at construction; one
-class serves both architectures and builds the vision tower when the config has one, in
-the engine dtype.
+class serves both MoE architectures and builds the vision tower when the config has one, in
+the engine dtype; a layer without routed experts runs a GatedMLP, and the dense
+architectures serve text only.
 """
 
 from __future__ import annotations
@@ -15,12 +16,13 @@ import mlx.core as mx
 from ftmetal.core import Batch
 from ftmetal.layers.base import BaseOP
 from ftmetal.layers.embedding import Embedding
+from ftmetal.layers.gated_mlp import GATE_UP_PARTS, GatedMLP
 from ftmetal.layers.gdn import IN_PROJ_BA_PARTS, IN_PROJ_QKVZ_PARTS, GatedDeltaNet
 from ftmetal.layers.linear import Linear
 from ftmetal.layers.norm import RMSNorm
 from ftmetal.layers.quantization.config import QuantScheme
 from ftmetal.layers.quantization.moe import ExpertSchemes
-from ftmetal.layers.shared_expert_moe import GATE_UP_PARTS, SharedExpertMoE
+from ftmetal.layers.shared_expert_moe import SharedExpertMoE
 from ftmetal.mm.item import MMItem
 from ftmetal.models.blocks import BaseLLMModel, embed_input_ids, select_last_rows
 from ftmetal.models.config import ModelConfig
@@ -73,19 +75,31 @@ class Qwen3_5DecoderLayer(BaseOP):
                 dtype=dtype,
             )
         mlp_prefix = f"{prefix}.mlp"
-        self.mlp = SharedExpertMoE(
-            config,
-            layer_id,
-            experts_schemes=ExpertSchemes(
-                *schemes_of(config, f"{mlp_prefix}.experts", (*GATE_UP_PARTS, "down_proj")),
-                is_gate_up_apart=config.is_expert_gate_up_apart,
-            ),
-            gate_scheme=scheme_of(config, f"{mlp_prefix}.gate"),
-            shared_gate_up_schemes=schemes_of(config, f"{mlp_prefix}.shared_expert", GATE_UP_PARTS),
-            shared_down_scheme=scheme_of(config, f"{mlp_prefix}.shared_expert.down_proj"),
-            shared_gate_scheme=scheme_of(config, f"{mlp_prefix}.shared_expert_gate"),
-            dtype=dtype,
-        )
+        self.mlp: GatedMLP | SharedExpertMoE
+        if config.is_moe:
+            self.mlp = SharedExpertMoE(
+                config,
+                layer_id,
+                experts_schemes=ExpertSchemes(
+                    *schemes_of(config, f"{mlp_prefix}.experts", (*GATE_UP_PARTS, "down_proj")),
+                    is_gate_up_apart=config.is_expert_gate_up_apart,
+                ),
+                gate_scheme=scheme_of(config, f"{mlp_prefix}.gate"),
+                shared_gate_up_schemes=schemes_of(
+                    config, f"{mlp_prefix}.shared_expert", GATE_UP_PARTS
+                ),
+                shared_down_scheme=scheme_of(config, f"{mlp_prefix}.shared_expert.down_proj"),
+                shared_gate_scheme=scheme_of(config, f"{mlp_prefix}.shared_expert_gate"),
+                dtype=dtype,
+            )
+        else:
+            self.mlp = GatedMLP(
+                config.hidden_size,
+                config.intermediate_size,
+                gate_up_schemes=schemes_of(config, mlp_prefix, GATE_UP_PARTS),
+                down_scheme=scheme_of(config, f"{mlp_prefix}.down_proj"),
+                dtype=dtype,
+            )
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps, dtype=dtype)
         self.post_attention_layernorm = RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps, dtype=dtype
@@ -123,7 +137,7 @@ class Qwen3_5Model(BaseOP):
         return self.norm.forward(x)
 
 
-class Qwen3_5MoeForCausalLM(BaseLLMModel):
+class Qwen3_5ForCausalLM(BaseLLMModel):
     def __init__(self, config: ModelConfig, *, dtype: mx.Dtype = mx.bfloat16) -> None:
         super().__init__()
         self.config = config
@@ -135,6 +149,17 @@ class Qwen3_5MoeForCausalLM(BaseLLMModel):
                 scheme=scheme_of(config, "lm_head"),
                 dtype=dtype,
             )
+
+    def forward(self, batch: Batch) -> mx.array:
+        hidden = select_last_rows(self.model.forward(batch), batch)
+        if self.config.tie_word_embeddings:
+            return self.model.embed_tokens.as_linear(hidden)
+        return self.lm_head.forward(hidden)
+
+
+class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLM):
+    def __init__(self, config: ModelConfig, *, dtype: mx.Dtype = mx.bfloat16) -> None:
+        super().__init__(config, dtype=dtype)
         if config.vision_config is not None:
             self.visual = Qwen3VLVisionModel(config.vision_config, channels_last=True)
             self.visual.set_dtype(dtype)
@@ -146,15 +171,14 @@ class Qwen3_5MoeForCausalLM(BaseLLMModel):
             layer.mlp.fuse_gates()
         return 0
 
-    def forward(self, batch: Batch) -> mx.array:
-        hidden = select_last_rows(self.model.forward(batch), batch)
-        if self.config.tie_word_embeddings:
-            return self.model.embed_tokens.as_linear(hidden)
-        return self.lm_head.forward(hidden)
-
     def encode(self, item: MMItem) -> mx.array:
         """[item.num_tokens, out_hidden_size] soft tokens of one image."""
         return self.visual.encode(item)
 
 
-__all__ = ["Qwen3_5DecoderLayer", "Qwen3_5Model", "Qwen3_5MoeForCausalLM"]
+__all__ = [
+    "Qwen3_5DecoderLayer",
+    "Qwen3_5ForCausalLM",
+    "Qwen3_5Model",
+    "Qwen3_5MoeForCausalLM",
+]
