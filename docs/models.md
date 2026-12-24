@@ -21,6 +21,7 @@ ftm serve --model ~/models/Qwen3.6-35B-A3B-4bit
 | Ornith-1.5-35B-A3B | ornith-ai: [INT4](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-MLX-4bit) (20 GB), [INT6](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-MLX-6bit) (28 GB), [INT8](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-MLX-8bit) (37 GB), [BF16](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-MLX) (69 GB) | no |
 | Ornith-1.5-122B | ornith-ai: [INT4](https://huggingface.co/ornith-ai/Ornith-1.5-122B-MLX-4bit) (70 GB), [INT8](https://huggingface.co/ornith-ai/Ornith-1.5-122B-MLX-8bit) (131 GB), [BF16](https://huggingface.co/ornith-ai/Ornith-1.5-122B-MLX) (245 GB) | yes |
 | Llama 3.2 1B Instruct | mlx-community: [BF16](https://huggingface.co/mlx-community/Llama-3.2-1B-Instruct-bf16) (2.5 GB) | no |
+| Qwen3.5-4B | mlx-community: [INT4](https://huggingface.co/mlx-community/Qwen3.5-4B-4bit) (3 GB) | no |
 
 A model whose experts do not fit in memory serves them from the SSD ([MoE offload](#moe-offload)).
 
@@ -32,6 +33,7 @@ checkpoint's `config.json`:
 | Family | `architectures` | Formats |
 | --- | --- | --- |
 | Qwen3.6 / Qwen3.5 MoE (Ornith-1.5 too) | `Qwen3_5MoeForConditionalGeneration`, `Qwen3_5MoeForCausalLM` | MLX, Hugging Face, exports |
+| Qwen3.5 dense (text only) | `Qwen3_5ForConditionalGeneration`, `Qwen3_5ForCausalLM` | MLX |
 | Gemma 4 (26B-A4B MoE, 31B dense) | `Gemma4ForConditionalGeneration`, `Gemma4ForCausalLM` | MLX, Hugging Face, exports |
 | Qwen4 MoE, Qwen3.8-Flash-Next | `Qwen4MoeForConditionalGeneration`, `Qwen4MoeForCausalLM`, `Qwen4ExpForConditionalGeneration`, `Qwen4ExpForCausalLM` | MLX |
 | Flint | `FlintForCausalLM` | MLX |
@@ -43,7 +45,8 @@ checkpoint's `config.json`:
 - Exports: ModelOpt and compressed-tensors NVFP4 and per-tensor FP8, such as
   [nvidia/Qwen3.6-35B-A3B-NVFP4](https://huggingface.co/nvidia/Qwen3.6-35B-A3B-NVFP4).
 
-Image input needs a `ForConditionalGeneration` checkpoint. GGUF is not served yet.
+Image input needs a `ForConditionalGeneration` checkpoint of a family that serves it; dense Qwen3.5
+serves text only. GGUF is not served yet.
 
 ## Image input
 

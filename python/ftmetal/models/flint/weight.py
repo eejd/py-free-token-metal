@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import mlx.core as mx
 
-from ftmetal.layers.shared_expert_moe import GATE_UP_PARTS
+from ftmetal.layers.gated_mlp import GATE_UP_PARTS
 from ftmetal.models.config import ModelConfig
 from ftmetal.models.loader import ExpertBytes, FuseRule, WeightRules, stacked_slices
 

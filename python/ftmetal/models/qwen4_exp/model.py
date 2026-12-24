@@ -23,11 +23,12 @@ from ftmetal.kernel._ext import _C
 from ftmetal.kvcache import pool_arrays
 from ftmetal.layers.base import BaseOP
 from ftmetal.layers.embedding import Embedding
+from ftmetal.layers.gated_mlp import GATE_UP_PARTS
 from ftmetal.layers.gdn import IN_PROJ_BA_PARTS, IN_PROJ_QKVZ_PARTS, GatedDeltaNet
 from ftmetal.layers.linear import Linear
 from ftmetal.layers.quantization.config import QuantScheme
 from ftmetal.layers.quantization.moe import ExpertSchemes
-from ftmetal.layers.shared_expert_moe import GATE_UP_PARTS, SharedExpertMoE
+from ftmetal.layers.shared_expert_moe import SharedExpertMoE
 from ftmetal.mm.item import MMItem
 from ftmetal.models.blocks import BaseLLMModel, embed_input_ids, select_last_rows
 from ftmetal.models.config import ModelConfig
