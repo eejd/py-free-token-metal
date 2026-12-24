@@ -59,6 +59,11 @@ TINY_LLAMA_CONFIG = {
 }
 
 
+# Random projections leave the residual small beside a tied embedding, so greedy decode would
+# repeat the last prompt token whatever attention computes.
+TIED_RESIDUAL_GAIN = 16
+
+
 def build_reference(seed: int, is_tied: bool = True) -> reference.Model:
     mx.random.seed(seed)
     args = {
@@ -74,6 +79,8 @@ def build_reference(seed: int, is_tied: bool = True) -> reference.Model:
         assert isinstance(value, mx.array)
         if key.endswith("norm.weight"):
             value = value + 0.05 * mx.random.normal(value.shape)
+        elif is_tied and key.endswith(("o_proj.weight", "down_proj.weight")):
+            value = value * TIED_RESIDUAL_GAIN
         params[key] = value
     model.load_weights(list(params.items()))
     model.set_dtype(mx.bfloat16)
@@ -149,17 +156,20 @@ def test_scaled_rope_matches_mlx_lm() -> None:
         assert mx.allclose(rotated[i], expected.reshape(2, 64), atol=1e-5, rtol=1e-5)
 
 
+# Seeds whose greedy decodes vary, every step's top two logits at least four bf16 steps apart.
 @pytest.mark.parametrize(
-    ("attention_backend", "is_tied"), [("mlx", True), ("metal", True), ("metal", False)]
+    ("attention_backend", "is_tied", "seed"),
+    [("mlx", True, 462), ("metal", True, 462), ("metal", False, 19)],
 )
 def test_greedy_decode_matches_mlx_lm(
-    tmp_path: Path, attention_backend: str, is_tied: bool
+    tmp_path: Path, attention_backend: str, is_tied: bool, seed: int
 ) -> None:
-    model = build_reference(seed=0, is_tied=is_tied)
+    model = build_reference(seed, is_tied)
     save_checkpoint(dict(tree_flatten(model.parameters())), tmp_path, is_tied)
-    prompt = random_prompt(0, 37)
+    prompt = random_prompt(seed, 37)
     steps = 16
     _, expected = reference_greedy(model, prompt, steps)
+    assert len(set(expected)) > 3
 
     scheduler = make_scheduler(tmp_path, attention_backend)
     params = SamplingParams(temperature=0.0, max_tokens=steps, ignore_eos=True)
@@ -179,9 +189,9 @@ def test_chunked_prefill_logits_match_mlx_lm(tmp_path: Path, attention_backend: 
 
 
 def test_replayed_decode_matches_eager(tmp_path: Path) -> None:
-    model = build_reference(seed=2)
+    model = build_reference(seed=179)
     save_checkpoint(dict(tree_flatten(model.parameters())), tmp_path)
-    prompt = np.array(random_prompt(2, 21), dtype=np.int32)
+    prompt = np.array(random_prompt(179, 21), dtype=np.int32)
     params = SamplingParams(temperature=0.0, max_tokens=16, ignore_eos=True)
 
     tokens: dict[bool, list[int]] = {}
@@ -190,6 +200,7 @@ def test_replayed_decode_matches_eager(tmp_path: Path) -> None:
         assert bool(scheduler.engine.graph_runner.graphs) is command_graph
         tokens[command_graph] = scheduler.generate(prompt, params)
     assert tokens[True] == tokens[False]
+    assert len(set(tokens[True])) > 3
 
 
 def test_missing_projection_is_refused(tmp_path: Path) -> None:
@@ -206,6 +217,7 @@ def test_missing_projection_is_refused(tmp_path: Path) -> None:
         ({"hidden_act": "gelu"}, "hidden_act"),
         ({"attention_bias": True}, "attention_bias"),
         ({"mlp_bias": True}, "mlp_bias"),
+        ({"rope_traditional": True}, "rope_traditional"),
         ({"num_key_value_heads": 3}, "KV heads"),
         ({"head_dim": None, "num_attention_heads": 6, "num_key_value_heads": 2}, "split"),
         ({"rope_scaling": {"rope_type": "yarn", "factor": 4.0}}, "unsupported rope type"),

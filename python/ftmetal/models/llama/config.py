@@ -55,6 +55,8 @@ def parse_config(config: dict[str, object], quant: QuantConfig | None = None) ->
         raise ValueError(f"Llama hidden_act {hidden_act!r} is not served")
     if config_bool(config, "attention_bias", False) or config_bool(config, "mlp_bias", False):
         raise ValueError("Llama attention_bias and mlp_bias are not served")
+    if config_bool(config, "rope_traditional", False):
+        raise ValueError("Llama rope_traditional (interleaved pairs) is not served")
     hidden_size = config_int(config, "hidden_size")
     num_heads = config_int(config, "num_attention_heads")
     num_kv_heads = config_int(config, "num_key_value_heads", num_heads)
