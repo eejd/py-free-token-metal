@@ -16,7 +16,8 @@ are merged in (`git merge --no-ff <tag>`); `local` is never rebased. Tags: `v<ba
 
 Verified on an M5 Pro, macOS 27.3: build, command_graph tests and a Gemma 4 26B-A4B smoke run.
 The full test suite has about 200 failures there with upstream's own pins too: run it with
-`MLX_ENABLE_TF32=0` on M5 GPUs (upstream PR #40), which leaves the `-mpp` flash prefill cases.
+`MLX_ENABLE_TF32=0` on M5 GPUs (upstream PR #40). That leaves mainly the `-mpp` flash prefill
+cases, plus three `qwen3_5_vl` cases and intermittent `export_serves_in_bf16` cases.
 Not done from `docs/dev/mlx-internals.md`: the kernels adapted from MLX 0.32.3 (notably
 `affine_slot_qmv.h`) were not re-diffed against 0.32.5, and their comments still name 0.32.3.
 
