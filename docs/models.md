@@ -20,6 +20,7 @@ ftm serve --model ~/models/Qwen3.6-35B-A3B-4bit
 | Flint | RecursiveSI: [INT4](https://huggingface.co/RecursiveSI/flint-int4) (23 GB); mlx-community: [INT6](https://huggingface.co/mlx-community/flint-oQ6e) (33 GB), [INT8](https://huggingface.co/mlx-community/flint-oQ8e) (42 GB) | no |
 | Ornith-1.5-35B-A3B | ornith-ai: [INT4](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-MLX-4bit) (20 GB), [INT6](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-MLX-6bit) (28 GB), [INT8](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-MLX-8bit) (37 GB), [BF16](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-MLX) (69 GB) | no |
 | Ornith-1.5-122B | ornith-ai: [INT4](https://huggingface.co/ornith-ai/Ornith-1.5-122B-MLX-4bit) (70 GB), [INT8](https://huggingface.co/ornith-ai/Ornith-1.5-122B-MLX-8bit) (131 GB), [BF16](https://huggingface.co/ornith-ai/Ornith-1.5-122B-MLX) (245 GB) | yes |
+| Llama 3.2 1B Instruct | mlx-community: [BF16](https://huggingface.co/mlx-community/Llama-3.2-1B-Instruct-bf16) (2.5 GB) | no |
 
 A model whose experts do not fit in memory serves them from the SSD ([MoE offload](#moe-offload)).
 
@@ -34,6 +35,7 @@ checkpoint's `config.json`:
 | Gemma 4 (26B-A4B MoE, 31B dense) | `Gemma4ForConditionalGeneration`, `Gemma4ForCausalLM` | MLX, Hugging Face, exports |
 | Qwen4 MoE, Qwen3.8-Flash-Next | `Qwen4MoeForConditionalGeneration`, `Qwen4MoeForCausalLM`, `Qwen4ExpForConditionalGeneration`, `Qwen4ExpForCausalLM` | MLX |
 | Flint | `FlintForCausalLM` | MLX |
+| Llama 3.x (dense) | `LlamaForCausalLM` | MLX (bf16) |
 
 - MLX: `mlx_lm.convert` and the like, in bf16, affine quantization including mixed per-layer
   bits, or the float block modes `mxfp4`, `nvfp4` and `mxfp8`.

@@ -154,6 +154,7 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
     "FlintForCausalLM": ModelSpec(
         "ftmetal.models.flint", "FlintForCausalLM", mlx_layout="mlx_layout", has_offload=True
     ),
+    "LlamaForCausalLM": ModelSpec("ftmetal.models.llama", "LlamaForCausalLM", serves_exports=False),
 }
 
 
