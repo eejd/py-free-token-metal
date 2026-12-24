@@ -1,10 +1,11 @@
 """Rotary embedding over per-token positions, and the 3-axis (t/h/w) mrope.
 
 Port of FreeToken layers/rotary.py. Divergences: only the default (NeoX, partial),
-proportional and 3-axis ropes are served; mx.fast.rope does the 1-D rotation with the
-batch's flat positions as per-token offsets, and kernel/rope/mrope.py the 3-axis one from an
-inv_freq table, instead of a cos/sin cache; MRotaryEmbedding is its own op, not a
-RotaryEmbedding subclass; build_section_table returns a numpy array.
+proportional, scaled (a given period table) and 3-axis ropes are served; mx.fast.rope does
+the 1-D rotation with the batch's flat positions as per-token offsets, and
+kernel/rope/mrope.py the 3-axis one from an inv_freq table, instead of a cos/sin cache;
+MRotaryEmbedding is its own op, not a RotaryEmbedding subclass; build_section_table returns a
+numpy array.
 """
 
 from __future__ import annotations
@@ -23,11 +24,18 @@ MRopeLayout = Literal["contiguous", "interleaved", "interleaved_glm"]
 
 class RotaryEmbedding(BaseOP):
     def __init__(
-        self, head_dim: int, rotary_dim: int, base: float, proportional: bool = False
+        self,
+        head_dim: int,
+        rotary_dim: int,
+        base: float,
+        proportional: bool = False,
+        *,
+        freqs: mx.array | None = None,
     ) -> None:
         """Default: the first rotary_dim dims rotate at frequencies spaced over rotary_dim.
         Proportional: all head_dim dims in NeoX pairs at frequencies spaced over head_dim,
-        of which only the first rotary_dim / 2 pairs turn (the rest have infinite period)."""
+        of which only the first rotary_dim / 2 pairs turn (the rest have infinite period).
+        freqs: the fp32 period of each of the rotary_dim / 2 pairs, in place of base's."""
         super().__init__()
         assert 0 < rotary_dim <= head_dim and rotary_dim % 2 == 0
         self.head_dim = head_dim
@@ -35,29 +43,22 @@ class RotaryEmbedding(BaseOP):
         self.base = base
         self.proportional = proportional
         # Underscored: a public array would become a loadable parameter.
-        self._freqs: mx.array | None = None
+        self._freqs = freqs
         if proportional:
+            assert freqs is None, "the proportional rope spaces its own periods"
             exponents = mx.arange(0, rotary_dim, 2, dtype=mx.float32) / head_dim
             still = mx.full(((head_dim - rotary_dim) // 2,), mx.inf, dtype=mx.float32)
             self._freqs = mx.concatenate([base**exponents, still])
             # A constant of every step, not a kernel a captured step would record.
             mx.eval(self._freqs)
+        elif freqs is not None:
+            assert freqs.shape == (rotary_dim // 2,), (freqs.shape, rotary_dim)
 
     def forward(self, positions: mx.array, x: mx.array) -> mx.array:
         """x is [num_tokens, num_heads, head_dim]; positions is int32 [num_tokens]."""
         num_tokens, num_heads, head_dim = x.shape
         x = x.reshape(num_tokens, num_heads, 1, head_dim)
-        if self.proportional:
-            rotated = mx.fast.rope(
-                x,
-                head_dim,
-                traditional=False,
-                base=None,
-                scale=1.0,
-                offset=positions,
-                freqs=self._freqs,
-            )
-        else:
+        if self._freqs is None:
             rotated = mx.fast.rope(
                 x,
                 self.rotary_dim,
@@ -65,6 +66,16 @@ class RotaryEmbedding(BaseOP):
                 base=self.base,
                 scale=1.0,
                 offset=positions,
+            )
+        else:
+            rotated = mx.fast.rope(
+                x,
+                head_dim if self.proportional else self.rotary_dim,
+                traditional=False,
+                base=None,
+                scale=1.0,
+                offset=positions,
+                freqs=self._freqs,
             )
         return rotated.reshape(num_tokens, num_heads, head_dim)
 

@@ -1,12 +1,13 @@
 """Model configuration: attention groups and the per-model geometry.
 
 Port of FreeToken models/config.py, reduced to the FULL, SWA, LINEAR and QSA group kinds
-and the fields Qwen3.5-style hybrid MoE, Gemma4 and Flint models use. Divergences: the quantization
-config is the checkpoint's MLX scheme map; no tensor parallelism or MTP; the MoE
+and the fields Qwen3.5-style hybrid MoE, Gemma4, Flint and Llama models use. Divergences: the
+quantization config is the checkpoint's MLX scheme map; no tensor parallelism or MTP; the MoE
 strategy is fused or offload; the
 LINEAR group emits a KVCacheGroupSpec too (its per-slot conv and state shapes), so every
-pool is sized from a spec; the rope variant is a rope_type field, not a scaling
-dictionary; vision_config is the checkpoint's raw section, which the tower parses.
+pool is sized from a spec; the rope variant is a rope_type field and the Llama 3 scaling its
+own record, not a scaling dictionary; vision_config is the checkpoint's raw section, which the
+tower parses.
 """
 
 from __future__ import annotations
@@ -23,6 +24,17 @@ from ftmetal.layers.rotary import MRopeLayout
 
 
 @dataclass(frozen=True)
+class Llama3RopeScaling:
+    """The llama3 rope_scaling section: frequency pairs slow down by factor according to
+    their wavelength against original_max_position_embeddings."""
+
+    factor: float
+    low_freq_factor: float
+    high_freq_factor: float
+    original_max_position_embeddings: int
+
+
+@dataclass(frozen=True)
 class RotaryConfig:
     head_dim: int
     rotary_dim: int
@@ -35,6 +47,8 @@ class RotaryConfig:
     # vision.
     mrope_section: tuple[int, int, int] | None = None
     mrope_layout: MRopeLayout = "contiguous"
+    # Llama 3 frequency scaling; None: the unscaled rope.
+    llama3_scaling: Llama3RopeScaling | None = None
 
 
 def mrope_layout_from_rope_params(rope_params: dict[str, object]) -> MRopeLayout:
@@ -401,6 +415,7 @@ __all__ = [
     "FullAttentionGroupConfig",
     "GatedDeltaOutputGate",
     "KVCacheGroupSpec",
+    "Llama3RopeScaling",
     "LinearGatedDeltaGroupConfig",
     "ModelConfig",
     "MoeStrategy",
