@@ -1,4 +1,4 @@
-"""Checkpoint -> model key rules for Qwen3.5 / 3.6 checkpoints.
+"""Checkpoint -> model key rules for Qwen3.5 / 3.6 checkpoints, MoE and dense.
 
 Port of FreeToken models/qwen3_5_moe/weight.py, with the vision rename of
 models/qwen3_vl/weight.py. Divergences: the rules read the MLX layout, which stores the norm
@@ -15,8 +15,8 @@ import re
 
 import mlx.core as mx
 
+from ftmetal.layers.gated_mlp import GATE_UP_PARTS
 from ftmetal.layers.gdn import IN_PROJ_BA_PARTS, IN_PROJ_QKVZ_PARTS
-from ftmetal.layers.shared_expert_moe import GATE_UP_PARTS
 from ftmetal.models.config import ModelConfig
 from ftmetal.models.loader import (
     ExpertBytes,
@@ -115,7 +115,10 @@ def weight_rules(model_config: ModelConfig) -> WeightRules:
     )
     # A tower this process does not build leaves its weights unread.
     tower = ("vision_tower.",) if model_config.vision_config is None else ()
-    drops = ("mtp.", "language_model.mtp.", *tower)
+    # A tied dense model's head is the embedding: some conversions store a redundant copy.
+    is_tied_dense = not model_config.is_moe and model_config.tie_word_embeddings
+    head = ("language_model.lm_head.",) if is_tied_dense else ()
+    drops = ("mtp.", "language_model.mtp.", *tower, *head)
     return WeightRules(
         renames=renames,
         segments=(("switch_mlp", "experts"),),

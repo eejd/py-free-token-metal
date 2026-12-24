@@ -110,6 +110,14 @@ QWEN4_EXP_VL = ModelSpec(
     has_offload=True,
     serves_exports=False,
 )
+# Dense Qwen3.5 serves text only: no encoder is built from its vision section.
+QWEN3_5_DENSE = ModelSpec(
+    "ftmetal.models.qwen3_5_moe",
+    "Qwen3_5ForCausalLM",
+    parse_config="parse_dense_config",
+    mlx_layout="mlx_layout",
+    serves_exports=False,
+)
 QWEN4_EXP_TEXT = ModelSpec(
     "ftmetal.models.qwen4_exp",
     "Qwen4ExpForCausalLM",
@@ -133,6 +141,8 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
         mlx_layout="mlx_layout",
         has_offload=True,
     ),
+    "Qwen3_5ForConditionalGeneration": QWEN3_5_DENSE,
+    "Qwen3_5ForCausalLM": QWEN3_5_DENSE,
     "Gemma4ForConditionalGeneration": ModelSpec(
         "ftmetal.models.gemma4",
         "Gemma4ForCausalLM",

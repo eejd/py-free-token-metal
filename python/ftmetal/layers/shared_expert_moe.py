@@ -19,40 +19,13 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from ftmetal.kernel.moe.moe_topk import moe_topk
-from ftmetal.layers.activation import silu_and_mul
 from ftmetal.layers.base import BaseOP
+from ftmetal.layers.gated_mlp import GatedMLP
 from ftmetal.layers.linear import Linear, LinearMerged
 from ftmetal.layers.moe import MoELayer, OffloadMoELayer
 from ftmetal.layers.quantization.config import QuantScheme
 from ftmetal.layers.quantization.moe import ExpertSchemes
 from ftmetal.models.config import ModelConfig
-
-# Checkpoint module paths of the fused gate_up projection's parts.
-GATE_UP_PARTS = ("gate_proj", "up_proj")
-
-
-class SharedExpert(BaseOP):
-    def __init__(
-        self,
-        hidden_size: int,
-        intermediate_size: int,
-        *,
-        gate_up_schemes: list[QuantScheme | None],
-        down_scheme: QuantScheme | None,
-        dtype: mx.Dtype,
-    ) -> None:
-        super().__init__()
-        self.gate_up_proj = LinearMerged(
-            hidden_size,
-            [intermediate_size, intermediate_size],
-            schemes=gate_up_schemes,
-            part_names=GATE_UP_PARTS,
-            dtype=dtype,
-        )
-        self.down_proj = Linear(intermediate_size, hidden_size, scheme=down_scheme, dtype=dtype)
-
-    def forward(self, x: mx.array) -> mx.array:
-        return self.down_proj.forward(silu_and_mul(self.gate_up_proj.forward(x)))
 
 
 class SharedExpertMoE(BaseOP):
@@ -94,7 +67,7 @@ class SharedExpertMoE(BaseOP):
                 schemes=experts_schemes,
                 dtype=dtype,
             )
-        self.shared_expert = SharedExpert(
+        self.shared_expert = GatedMLP(
             config.hidden_size,
             config.shared_expert_intermediate_size,
             gate_up_schemes=shared_gate_up_schemes,
@@ -158,4 +131,4 @@ def offload_routers(model: nn.Module) -> dict[int, Callable[[mx.array], mx.array
     }
 
 
-__all__ = ["GATE_UP_PARTS", "SharedExpert", "SharedExpertMoE", "offload_routers"]
+__all__ = ["SharedExpertMoE", "offload_routers"]
