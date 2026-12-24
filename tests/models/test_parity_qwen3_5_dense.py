@@ -25,7 +25,7 @@ from ftmetal.mm.media import image_reject_reason
 from ftmetal.models.qwen3_5_moe.config import parse_dense_config
 from ftmetal.scheduler.scheduler import Scheduler
 from ftmetal.server.args import ServerArgs
-from tiny_model import reference_greedy
+from tiny_model import hf_layout_weights, reference_greedy
 
 # Every quantized linear and the embedding take inputs divisible by the group size.
 TINY_DENSE_CONFIG = {
@@ -65,7 +65,7 @@ UNREAD_TENSORS = (
 )
 
 
-def build_reference(seed: int, is_tied: bool = True) -> reference.Model:
+def build_reference(seed: int, is_tied: bool = True, is_quantized: bool = True) -> reference.Model:
     mx.random.seed(seed)
     model = reference.Model(
         reference.ModelArgs(
@@ -82,7 +82,8 @@ def build_reference(seed: int, is_tied: bool = True) -> reference.Model:
         params[key] = value
     model.load_weights(list(params.items()))
     model.set_dtype(mx.float32)
-    nn.quantize(model, QUANTIZATION["group_size"], QUANTIZATION["bits"])
+    if is_quantized:
+        nn.quantize(model, QUANTIZATION["group_size"], QUANTIZATION["bits"])
     mx.eval(model.parameters())
     return model
 
@@ -180,6 +181,30 @@ def test_unread_tensors_are_dropped(tmp_path: Path, extra: tuple[str, ...], is_t
     assert scheduler.generate(np.array(prompt, dtype=np.int32), params) == expected
 
 
+def test_hugging_face_layout_matches_mlx_lm(tmp_path: Path) -> None:
+    """The bf16 release's layout: model.language_model. names, unshifted norms, an MTP head."""
+    model = build_reference(seed=4, is_quantized=False)
+    weights = hf_layout_weights(dict(tree_flatten(model.parameters())), "model.language_model.")
+    weights["model.visual.patch_embed.proj.weight"] = mx.zeros((4, 4, 2, 2, 2))
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+    config = {
+        "architectures": ["Qwen3_5ForConditionalGeneration"],
+        "model_type": "qwen3_5",
+        "text_config": TINY_DENSE_CONFIG,
+        "vision_config": VISION_CONFIG,
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    prompt = random_prompt(4, 30)
+    expected_logits, expected = reference_greedy(model, prompt, 12)
+
+    logits = last_chunk_logits(make_scheduler(tmp_path, 16), prompt)
+    # M5-class GPUs run these unquantized float32 matmuls in TF32, a few 1e-3 off.
+    assert mx.allclose(logits, expected_logits[-1], atol=1e-2, rtol=0.0)
+    params = SamplingParams(temperature=0.0, max_tokens=12, ignore_eos=True)
+    scheduler = make_scheduler(tmp_path, 16)
+    assert scheduler.generate(np.array(prompt, dtype=np.int32), params) == expected
+
+
 def test_replayed_decode_matches_eager(tmp_path: Path) -> None:
     save_checkpoint(build_reference(seed=2), tmp_path)
     prompt = np.array(random_prompt(2, 21), dtype=np.int32)
@@ -199,6 +224,9 @@ def test_dense_model_serves_text_only(tmp_path: Path) -> None:
     assert config.served_modalities == frozenset()
     assert image_reject_reason(config) == "the served model has no vision support"
     assert not config.model_config.is_mrope
+    # A direct caller of the parser gets the 1-D rope too.
+    raw = {"text_config": TINY_DENSE_CONFIG, "vision_config": VISION_CONFIG}
+    assert not parse_dense_config(raw).is_mrope
 
 
 @pytest.mark.parametrize(
