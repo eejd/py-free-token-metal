@@ -4,6 +4,10 @@ Primary upstream: https://github.com/FlashML-org/FreeToken-metal (`main` mirrors
 `local` = release v0.0.2 plus the branches below, each cut from that tag. Upstream releases
 are merged in (`git merge --no-ff <tag>`); `local` is never rebased. Tags: `v<base>-local<NN>`.
 
+**Ahead of a release:** since 2026-12-26 `local` also contains upstream `main` up to `b7769b7`, three commits after
+v0.0.2, for Inkling 2 Mini (#12). The owner approved this as an exception to "releases only"; the next upstream release
+merges normally.
+
 | Branch | What | Source | Upstream status |
 |---|---|---|---|
 | `topic/simdgroup-flash-prefill` | default flash prefill to simdgroup GEMMs (mpp gives wrong attention on M5 Pro, M6) | FlashML-org/FreeToken-metal@905f4a6a385153ec75a807e88e2be5562583e1a7 (RaunakGengiti2725, PR #38) | open: #38, issue #30; #37 is an alternative fix |
