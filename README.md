@@ -20,13 +20,21 @@ an edge-native MoE serving engine, built on [MLX](https://github.com/ml-explore/
 - **Fast on Metal**: custom Metal kernels and captured decode steps keep the GPU busy.
 - **Prefix caching**: multi-turn and agent sessions reuse the context they already sent.
 - **MoE offload**: models larger than memory serve their experts from the SSD.
-- **Models**: Qwen3.6-35B-A3B, Gemma 4, Qwen3.8-Flash-Next and Flint, with image input.
+- **Models**: Qwen3.6-35B-A3B, Gemma 4, Qwen3.8-Flash-Next, Flint and Inkling 2 Mini, with image
+  input.
 - **Agent-ready**: OpenAI and Anthropic APIs, and `ftm launch` for Claude Code, Codex, OpenCode and
   more.
 
 Runs on Apple Silicon Macs with macOS 15 or later.
 
 ## Getting Started
+
+### Desktop app
+
+Download FreeToken for Mac at [flashml.ai](https://www.flashml.ai/). It sets the engine up for you
+and gives you a GUI for running models, chatting, and tuning the engine.
+
+### CLI
 
 Install FreeToken-metal with [uv](https://docs.astral.sh/uv/) (recommended) or pip:
 
