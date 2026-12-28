@@ -264,7 +264,7 @@ class ForcedToolCompiler:
 
 
 # A parameter's value that opens a JSON array or object.
-JSON_VALUE_START = re.compile(r"<parameter=[^<>\n]*>\n?(?=[\[{])")
+JSON_VALUE_START = re.compile(r"<parameter=[^<>\n]*>\s*+(?=[\[{])")
 
 
 def holds_quoted_closer(text: str) -> bool:

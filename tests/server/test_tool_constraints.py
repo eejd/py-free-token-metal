@@ -458,3 +458,11 @@ def test_without_a_grammar_the_reply_is_only_the_forced_blocks(
     monkeypatch.setattr("ftmetal.server.function_call_parser.FORWARD_UNKNOWN_TOOLS", False)
     forced = ForcedToolCall(names=frozenset({"write"}), single=True, tools=typed_write({}))
     assert forced_calls(text, forced, completed=False) is None
+
+
+@pytest.mark.parametrize("lead", ["  ", "\n", "\t\n "])
+def test_a_cut_value_behind_leading_whitespace_fails_the_call(
+    tiny_model_dir: Path, lead: str
+) -> None:
+    text = written(path="notes.md", tags=lead + '["a </parameter> b"]')
+    assert read_call(tiny_model_dir, {"tags": {}}, text) is None
