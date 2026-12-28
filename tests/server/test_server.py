@@ -183,11 +183,15 @@ CHAT_CASES: list[
     (
         "qwen3_coder",
         "qwen3",
-        f"Two lookups.</think>\n\nOn it.\n{QWEN3_CODER_PARIS}\n{QWEN3_CODER_CET}",
-        {"tools": TOOLS, "tool_choice": "required"},
-        "Two lookups.",
-        "On it.",
-        [PARIS_CALL, CET_CALL],
+        "<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>",
+        {
+            "tools": TOOLS,
+            "tool_choice": {"type": "function", "function": {"name": "get_weather"}},
+            "chat_template_kwargs": {"enable_thinking": False},
+        },
+        "",
+        "",
+        [PARIS_CALL],
         "tool_calls",
     ),
     # tool_choice none: the model sees no tools and its markup stays content.
@@ -278,6 +282,58 @@ def test_chat_completion_splits_reasoning_content_and_tool_calls(
     streamed_reasoning, streamed_content, streamed_calls, streamed_finish = streamed_chat(events)
     assert (streamed_reasoning, streamed_content.strip()) == (reasoning, content)
     assert (streamed_calls, streamed_finish) == (calls, finish_reason)
+
+
+@pytest.mark.parametrize(
+    ("tool_choice", "tool_call_parser", "enable_thinking", "message"),
+    [
+        ("required", "qwen3_coder", False, "needs exactly one tool"),
+        ({"type": "function", "function": {"name": "nope"}}, "qwen3_coder", False, "not in tools"),
+        ({"type": "function", "function": {"name": "get_time"}}, "qwen3", False, "not supported"),
+        ({"type": "function", "function": {"name": "get_time"}}, "qwen3_coder", True, "thinking"),
+    ],
+)
+def test_forced_tool_choice_refusals_name_the_problem(
+    tiny_model_dir: Path,
+    scripted: type[ScriptedScheduler],
+    tool_choice: JsonValue,
+    tool_call_parser: str,
+    enable_thinking: bool,
+    message: str,
+) -> None:
+    args = tiny_server_args(tiny_model_dir, tool_call_parser)
+    body = {
+        **chat_body(),
+        "tools": TOOLS,
+        "tool_choice": tool_choice,
+        "chat_template_kwargs": {"enable_thinking": enable_thinking},
+    }
+    with TestClient(create_app(args)) as client:
+        rejected = client.post("/v1/chat/completions", json=body)
+    assert rejected.status_code == 400
+    assert message in rejected.json()["error"]["message"]
+    assert all(not instance.prompt_admissions for instance in scripted.instances)
+
+
+def test_forced_tool_call_starts_from_the_forced_prefix(
+    client: TestClient, scripted: type[ScriptedScheduler]
+) -> None:
+    body = {
+        **chat_body(),
+        "tools": TOOLS,
+        "tool_choice": {"type": "function", "function": {"name": "get_time"}},
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+    completion = client.post("/v1/chat/completions", json=body).json()
+    prompt = scripted.instances[0].prompt_text(uid_of(completion))
+    assert prompt.endswith("<tool_call>\n<function=get_time>\n")
+
+
+def test_unforced_request_takes_no_prefix(client: TestClient, scripted: type[ScriptedScheduler]) -> None:
+    body = {**chat_body(), "tools": TOOLS, "tool_choice": "auto"}
+    completion = client.post("/v1/chat/completions", json=body).json()
+    prompt = scripted.instances[0].prompt_text(uid_of(completion))
+    assert not prompt.endswith("<function=get_time>\n")
 
 
 def test_chat_completion_counts_usage(client: TestClient, tiny_model_dir: Path) -> None:
@@ -415,7 +471,12 @@ def test_tools_reach_the_chat_template(
     tool_choice: JsonValue,
     rendered: list[str],
 ) -> None:
-    body = {**chat_body(), "tools": TOOLS, "tool_choice": tool_choice}
+    body = {
+        **chat_body(),
+        "tools": TOOLS,
+        "tool_choice": tool_choice,
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
     completion = client.post("/v1/chat/completions", json=body).json()
     prompt = scripted.instances[0].prompt_text(uid_of(completion))
     if rendered:

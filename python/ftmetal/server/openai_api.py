@@ -225,6 +225,14 @@ async def handle_chat_completion(
     except ValueError as exc:
         return create_error_response(str(exc))
 
+    try:
+        forced_prefix = _forced_tool_prefix(
+            req, spec.chat_template_kwargs, getattr(state.config, "tool_call_parser", "llama3")
+        )
+    except ValueError as exc:
+        return create_error_response(str(exc), param="tool_choice")
+    spec.forced_prefix = forced_prefix
+
     if req.stream:
         # Non-stream requests already surface render failures as a clean 400
         # through GenerationError; only the stream path needs the pre-check.
@@ -711,6 +719,40 @@ def _tools_for_template(req: ChatCompletionRequest) -> list[dict[str, Any]] | No
 
 def _should_parse_tools(req: ChatCompletionRequest) -> bool:
     return bool(req.tools) and req.tool_choice != "none"
+
+
+# Tool-call formats whose opener the server can append to the prompt. The opener fixes the
+# called name before the model writes a token, so the name is limited to the offered tools.
+_FORCEABLE_TOOL_PARSERS = frozenset({"qwen3_coder"})
+
+
+def _forced_tool_prefix(
+    req: ChatCompletionRequest, chat_template_kwargs: dict[str, Any], tool_call_parser: str
+) -> str | None:
+    """The opener that forces a call to the tool ``tool_choice`` selects, or None when
+    ``tool_choice`` forces nothing. Raises ValueError (an HTTP 400) for a forced call the
+    server cannot guarantee."""
+    choice = req.tool_choice
+    if choice is None or choice in ("auto", "none"):
+        return None
+    offered = [tool.function.name for tool in req.tools or []]
+    if isinstance(choice, ToolChoiceObject):
+        name = choice.function.name
+        if name not in offered:
+            raise ValueError(f"tool_choice names {name!r}, which is not in tools")
+    elif len(offered) == 1:  # "required" with one tool
+        name = offered[0]
+    else:
+        raise ValueError(
+            "tool_choice 'required' needs exactly one tool; name the tool in tool_choice"
+        )
+    if tool_call_parser not in _FORCEABLE_TOOL_PARSERS:
+        raise ValueError(
+            f"tool_choice forcing is not supported for tool_call_parser {tool_call_parser!r}"
+        )
+    if chat_template_kwargs.get("enable_thinking") is not False:
+        raise ValueError("tool_choice forcing needs thinking disabled (enable_thinking=false)")
+    return f"<tool_call>\n<function={name}>\n"
 
 
 def _tool_calls_to_openai(calls: list[ToolCallItem]) -> list[dict[str, Any]]:

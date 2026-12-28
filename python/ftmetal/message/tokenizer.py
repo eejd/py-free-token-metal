@@ -75,6 +75,9 @@ class TokenizeMsg(BaseTokenizerMsg):
     # How system messages after the conversation's first turn are rendered (auto, preserve
     # or fold); None leaves them to the chat template.
     inline_system_policy: str | None = None
+    # Text appended after the generation prompt so the model continues inside a tool call the
+    # server has already opened; None for ordinary requests.
+    forced_prefix: str | None = None
 
 
 @dataclass(kw_only=True)

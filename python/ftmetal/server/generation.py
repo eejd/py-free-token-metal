@@ -201,6 +201,8 @@ class GenSpec:
         None  # tools for FunctionCallParser; None disables parsing
     )
     inline_system_policy: str | None = None
+    # Text the prompt ends with after the generation prompt (a forced tool call's opener).
+    forced_prefix: str | None = None
 
     @property
     def parse_tools(self) -> bool:
@@ -370,6 +372,7 @@ async def submit_generation(spec: GenSpec, state: Any) -> int:
             tools=spec.template_tools,
             images=images,
             inline_system_policy=spec.inline_system_policy,
+            forced_prefix=spec.forced_prefix,
         )
     )
     return uid
@@ -435,6 +438,7 @@ async def prerender_error(spec: GenSpec, state: Any) -> GenerationError | None:
         chat_template_kwargs=spec.chat_template_kwargs,
         tools=spec.template_tools,
         inline_system_policy=spec.inline_system_policy,
+        forced_prefix=spec.forced_prefix,
     )
     try:
         manager = await asyncio.to_thread(build)
@@ -524,6 +528,8 @@ def _parse_tool_response(
     spec: GenSpec,
     state: Any,
 ) -> tuple[str, list[ToolCallItem]] | None:
+    if spec.forced_prefix:
+        text = spec.forced_prefix + text
     if not spec.parse_tools:
         return None
     if not any(tag in text for tag in TOOLS_TAG_LIST):
@@ -776,6 +782,10 @@ async def _generate_events_impl(
                     )
         return out
 
+    if tool_parser is not None and spec.forced_prefix:
+        # The prompt already opened the call, so its header goes through the parser first.
+        for ev in _route_tool_text(spec.forced_prefix):
+            yield ev
     engine_finish_reason: str | None = None
     engine_matched_stop: str | None = None
     timings: dict[str, Any] | None = None
