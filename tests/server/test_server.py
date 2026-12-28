@@ -1572,3 +1572,55 @@ def test_real_model_answers_over_http() -> None:
     chunks = [json.loads(event) for event in events[:-1]]
     assert any("reasoning_content" in chunk["choices"][0]["delta"] for chunk in chunks[1:])
     assert chunks[-1]["choices"][0]["finish_reason"] == "length"
+
+
+@pytest.mark.parametrize(
+    ("script", "fields", "scored"),
+    [
+        # The parser drops a <think> the answer mentions; its token goes unscored.
+        ("plan</think>\n\nWrap <think> tags.", {}, "Wrap  tags."),
+        # A held "<" that was not a marker.
+        ("<< x", {"chat_template_kwargs": {"enable_thinking": False}}, "<< x"),
+    ],
+)
+def test_logprobs_survive_an_answer_the_parser_rewrites(
+    client: TestClient,
+    scripted: type[ScriptedScheduler],
+    monkeypatch: pytest.MonkeyPatch,
+    script: str,
+    fields: dict[str, JsonValue],
+    scored: str,
+) -> None:
+    monkeypatch.setattr(scripted, "script", script)
+    body = {**chat_body(), **fields, "logprobs": True}
+    response = client.post("/v1/chat/completions", json=body)
+    assert response.status_code == 200, response.text
+    [choice] = response.json()["choices"]
+    assert choice["message"]["content"] == scored
+    assert scored_text(choice["logprobs"]["content"]) == scored
+    events = sse_events(client.post("/v1/chat/completions", json={**body, "stream": True}).text)
+    assert events[-1] == "[DONE]"
+    streamed = [
+        entry
+        for event in events[:-1]
+        for chunk_choice in json.loads(event)["choices"]
+        for entry in chunk_choice.get("logprobs", {}).get("content", [])
+    ]
+    assert scored_text(streamed) == streamed_chat(events)[1]
+
+
+def test_the_tokenizer_decoder_is_probed_once_and_off_the_event_loop(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    on_loop: list[bool] = []
+
+    def probe(tokenizer: Tokenizer) -> bool:
+        on_loop.append(asyncio._get_running_loop() is not None)
+        return True
+
+    monkeypatch.setattr("ftmetal.tokenizer.is_byte_level", probe)
+    monkeypatch.setattr("ftmetal.server.openai_api.is_byte_level", probe, raising=False)
+    for _ in range(2):
+        response = client.post("/v1/chat/completions", json={**chat_body(), "logprobs": True})
+        assert response.status_code == 200, response.text
+    assert on_loop == [False]

@@ -634,16 +634,23 @@ def _reply_error(ack: Any) -> GenerationError:
     return GenerationError(ack.error, code)
 
 
+# The markers a reasoning parser drops from the text it passes on as content.
+_THINK_MARKERS = ("<think>", "</think>")
+
+
 class AnswerScores:
     """Matches a reply's scored tokens to its content, which the reasoning parser cuts out of
-    the output text: only a token whose bytes all lie in the content is reported."""
+    the output text: only a token whose characters all reached the content is reported."""
 
     def __init__(self) -> None:
         self.text = ""
         self.tokens: list[ScoredToken] = []
-        # The content's span in the output text, in characters; None before any content.
-        self.start: int | None = None
-        self.end = 0
+        # Whether the parser has passed any of the text on as reasoning.
+        self.reasoned = False
+        # How far the content has been matched in the output text, and the matched positions;
+        # None before any content.
+        self.position: int | None = None
+        self.kept: set[int] = set()
 
     def add(self, ack: Any) -> None:
         self.text += ack.incremental_output
@@ -653,18 +660,37 @@ class AnswerScores:
         """The tokens newly inside the content, after content, its next piece."""
         if not content:
             return []
-        if self.start is None:
-            position = self.text.rfind(content)
-            assert position >= 0, "content is not a slice of the output"
-            self.start = position
-        else:
-            position = self.text.find(content, self.end)
-            assert position >= 0, "content is not a slice of the output"
-        self.end = position + len(content)
-        first = len(self.text[: self.start].encode())
-        last = len(self.text[: self.end].encode())
-        inside = [t for t in self.tokens if t.start >= first and t.end <= last]
-        self.tokens = [t for t in self.tokens if t.end > last]
+        if self.position is None:
+            end = self.text.find("</think>")
+            self.position = end + len("</think>") if self.reasoned and end >= 0 else 0
+        # The content is the output text less what the parser dropped, so walk both.
+        matched = 0
+        position = self.position
+        while matched < len(content) and position < len(self.text):
+            dropped = next(
+                (
+                    marker
+                    for marker in _THINK_MARKERS
+                    if self.text.startswith(marker, position)
+                    and not content.startswith(marker, matched)
+                ),
+                None,
+            )
+            if dropped is not None:
+                position += len(dropped)
+                continue
+            if self.text[position] == content[matched]:
+                self.kept.add(position)
+                matched += 1
+            position += 1
+        self.position = position
+        inside = [
+            token
+            for token in self.tokens
+            if token.end <= position
+            and all(at in self.kept for at in range(token.start, max(token.end, token.start + 1)))
+        ]
+        self.tokens = [token for token in self.tokens if token.end > position]
         return inside
 
 
@@ -917,7 +943,7 @@ async def _generate_events_impl(
     # Set for a request with logprobs, which never has tools: its content is emitted here.
     scores = None if spec.sampling_params.logprob_top_n is None else AnswerScores()
 
-    def content(text: str) -> ContentDelta:
+    def answer_delta(text: str) -> ContentDelta:
         text = strip_special_tokens(text, specials)
         return ContentDelta(text, [] if scores is None else scores.take(text))
 
@@ -940,6 +966,8 @@ async def _generate_events_impl(
             if reasoning_delta:
                 stripped_reasoning = strip_special_tokens(reasoning_delta, specials)
                 if stripped_reasoning:  # a bare special token must not open a thinking block
+                    if scores is not None:
+                        scores.reasoned = True
                     yield ReasoningDelta(stripped_reasoning)
         if content_delta:
             if tool_parser is not None:
@@ -948,7 +976,7 @@ async def _generate_events_impl(
             elif parse_tools:
                 pending += content_delta
             else:
-                yield content(content_delta)
+                yield answer_delta(content_delta)
         if ack.finished:
             engine_finish_reason = getattr(ack, "finish_reason", None)
             engine_matched_stop = getattr(ack, "matched_stop", None)
@@ -961,6 +989,8 @@ async def _generate_events_impl(
         if flush_reasoning:
             stripped_reasoning = strip_special_tokens(flush_reasoning, specials)
             if stripped_reasoning:
+                if scores is not None:
+                    scores.reasoned = True
                 yield ReasoningDelta(stripped_reasoning)
         if flush_content:
             if tool_parser is not None:
@@ -969,7 +999,7 @@ async def _generate_events_impl(
             elif parse_tools:
                 pending += flush_content
             else:
-                yield content(flush_content)
+                yield answer_delta(flush_content)
 
     # Engine reason ("stop"/"length"); a tool call overrides it, but a truncation (length) wins.
     finish_reason = engine_finish_reason or "stop"
@@ -1077,10 +1107,14 @@ async def _generate_full_impl(uid: int, spec: GenSpec, state: Any) -> GenResult:
 
     specials = _leaked_special_tokens(state)
     content_text = strip_special_tokens(content_text, specials)
+    logprobs = None
+    if scores is not None:
+        scores.reasoned = bool(reasoning_text)
+        logprobs = scores.take(content_text)
     return GenResult(
         reasoning=strip_special_tokens(reasoning_text, specials).strip(),
         content=content_text,
-        logprobs=None if scores is None else scores.take(content_text),
+        logprobs=logprobs,
         tool_calls=tool_calls,
         finish_reason=finish_reason,
         prompt_tokens=prompt_tokens,

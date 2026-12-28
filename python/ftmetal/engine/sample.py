@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 
 import mlx.core as mx
 
-from ftmetal.core import Batch, Req, TokenScore, ToolRow, host_floats, host_ints
+from ftmetal.core import Batch, Req, TokenScore, ToolRow, host_floats
 from ftmetal.env import read_env
 from ftmetal.kernel.sample.sample_tokens import sample_tokens
 
@@ -68,13 +68,14 @@ class RowScores:
     def by_row(self) -> dict[int, TokenScore]:
         """Batch row -> its score, on the host."""
         chosen = host_floats(self.chosen)
+        # Read whole: a slice would be a new op, queued behind the step already dispatched.
+        ids = [] if self.top_ids is None else self.top_ids.tolist()
+        values = [] if self.top_values is None else self.top_values.tolist()
         scores: dict[int, TokenScore] = {}
         for index, (row, top_n) in enumerate(self.rows):
             top: list[tuple[int, float]] = []
             if top_n:
-                assert self.top_ids is not None and self.top_values is not None
-                ids = host_ints(self.top_ids[index, :top_n])
-                top = list(zip(ids, host_floats(self.top_values[index, :top_n]), strict=True))
+                top = list(zip(ids[index][:top_n], values[index][:top_n], strict=True))
             scores[row] = TokenScore(logprob=chosen[index], top=top)
         return scores
 

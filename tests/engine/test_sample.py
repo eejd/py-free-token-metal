@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from ftmetal.core import Batch, Req, SamplingParams
-from ftmetal.engine.sample import Sampler, apply_top_k, apply_top_p
+from ftmetal.engine.sample import RowScores, Sampler, apply_top_k, apply_top_p
 from ftmetal.scheduler.prefill import ChunkedReq
 
 
@@ -201,3 +201,23 @@ def test_scores_are_the_models_log_softmax_of_the_opted_in_rows(top_n: int) -> N
         [expected[token].item() for token in ranked]
     )
     assert sampler.log_distribution(logits, sampler.prepare(batch_of([SamplingParams()]))) is None
+
+
+class EvaluatedOnly:
+    """An array the host may only read whole: slicing it would queue behind the next step."""
+
+    def __init__(self, array: mx.array) -> None:
+        self.array = array
+
+    def tolist(self) -> object:
+        return self.array.tolist()
+
+
+def test_reading_scores_builds_no_new_array_ops() -> None:
+    scores = RowScores(
+        rows=[(0, 2)],
+        chosen=mx.array([-0.5]),
+        top_ids=EvaluatedOnly(mx.array([[3, 1, 2]], dtype=mx.uint32)),
+        top_values=EvaluatedOnly(mx.array([[-0.5, -1.0, -2.0]])),
+    )
+    assert scores.by_row()[0].top == [(3, -0.5), (1, -1.0)]

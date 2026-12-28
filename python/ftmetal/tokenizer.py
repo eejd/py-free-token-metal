@@ -23,6 +23,7 @@ client writes <bos> into it.
 
 from __future__ import annotations
 
+import codecs
 import json
 import logging
 import threading
@@ -211,12 +212,20 @@ class TokenizeManager:
         # The template's effort and thinking controls, probed on first use.
         self.probed_effort_profile: EffortProfile | None = None
         self.probed_thinking_profile: ThinkingProfile | None = None
+        self.probed_byte_level: bool | None = None
         self.effort_lock = threading.Lock()
         # (requested effort, the gear it was served as) pairs already logged.
         self.logged_effort_maps: set[tuple[str, str | None]] = set()
         # The probed inline system mode per JSON (tools, kwargs), oldest first.
         self.inline_system_lock = threading.Lock()
         self.inline_system_modes: dict[str, str] = {}
+
+    def byte_level(self) -> bool:
+        """is_byte_level of this tokenizer, probed once: it serializes the whole tokenizer,
+        so call it off the event loop."""
+        if self.probed_byte_level is None:
+            self.probed_byte_level = is_byte_level(self.tokenizer)
+        return self.probed_byte_level
 
     def render_prompt(self, msg: TokenizeMsg, add_generation_prompt: bool = True) -> str:
         """The prompt text. A conversation's reasoning_effort is quantized first: every render
@@ -413,10 +422,15 @@ class DecodeStatus:
     surr_offset: int = 0
     # Decoded text not sent yet: a suffix that may still grow into a stop string.
     unsent_str: str = ""
-    # Scored tokens whose bytes are not all sent yet, and the output bytes decoded and sent.
+    # Scored tokens whose characters are not all sent yet. Their bytes are decoded as the
+    # output is, so a token's span counts the same characters as the text, invalid UTF-8 (one
+    # replacement character per broken sequence) included.
     unsent_tokens: list[ScoredToken] = field(default_factory=list)
-    decoded_bytes: int = 0
-    sent_bytes: int = 0
+    utf8: codecs.IncrementalDecoder = field(
+        default_factory=lambda: codecs.getincrementaldecoder("utf-8")("replace")
+    )
+    decoded_chars: int = 0
+    sent_chars: int = 0
 
 
 def byte_level_alphabet() -> dict[str, int]:
@@ -464,11 +478,19 @@ class DetokenizeManager:
         # A logit past the vocabulary stands for no bytes.
         return b"" if piece is None else bytes(self.alphabet[char] for char in piece)
 
-    def scored_token(self, token_id: int, start: int, score: TokenScore) -> ScoredToken:
+    def scored_token(self, token_id: int, status: DecodeStatus, score: TokenScore) -> ScoredToken:
         token = self.token_bytes(token_id)
+        start = status.decoded_chars
+        was_pending = bool(status.utf8.getstate()[0])
+        decoded = status.utf8.decode(token)
+        status.decoded_chars += len(decoded)
+        # A token that cannot continue an earlier one's partial character breaks it: the
+        # replacement character is the earlier token's, not this one's.
+        if was_pending and decoded.startswith(REPLACEMENT_CHARACTER) and token[0] & 0xC0 != 0x80:
+            start += 1
         return ScoredToken(
             start=start,
-            end=start + len(token),
+            end=status.decoded_chars + bool(status.utf8.getstate()[0]),
             token=token,
             logprob=score.logprob,
             top=[(self.token_bytes(other), logprob) for other, logprob in score.top],
@@ -488,9 +510,9 @@ class DetokenizeManager:
         if not (msg.finished and msg.next_token in self.eos_token_ids):
             status.decoded_ids.append(msg.next_token)
             if msg.score is not None:
-                scored = self.scored_token(msg.next_token, status.decoded_bytes, msg.score)
-                status.unsent_tokens.append(scored)
-                status.decoded_bytes = scored.end
+                status.unsent_tokens.append(
+                    self.scored_token(msg.next_token, status, msg.score)
+                )
         surr_text = self.tokenizer.decode(
             status.decoded_ids[status.surr_offset : status.read_offset], skip_special_tokens=False
         )
@@ -519,10 +541,10 @@ class DetokenizeManager:
             matched_stop, finish_reason = None, None
         status.unsent_str = text[emit_end:]
         # A token a stop string cuts is never completed, so it is never scored.
-        status.sent_bytes += len(text[:emit_end].encode())
+        status.sent_chars += emit_end
         sent = 0
         for scored in status.unsent_tokens:
-            if scored.end > status.sent_bytes:
+            if scored.end > status.sent_chars:
                 break
             sent += 1
         scored_tokens, status.unsent_tokens = (

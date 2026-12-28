@@ -25,7 +25,6 @@ from ftmetal.core import SamplingParams
 from ftmetal.effort import EFFORT_SCALE, KNOWN_REASONING_EFFORTS
 from ftmetal.message.frontend import ScoredToken
 from ftmetal.message.tokenizer import TokenizeMsg
-from ftmetal.tokenizer import is_byte_level
 
 from .api_models import (
     ChatCompletionRequest,
@@ -765,7 +764,7 @@ async def _unscorable(spec: GenSpec, state: Any) -> str | None:
     if getattr(state.config, "reasoning_parser", None) not in _SCORABLE_REASONING_PARSERS:
         return "with this model's reasoning parser"
     manager = await asyncio.to_thread(state.frontend_tokenizer)
-    if not is_byte_level(manager.tokenizer):
+    if not await asyncio.to_thread(manager.byte_level):
         return "with this model's tokenizer"
     return None
 

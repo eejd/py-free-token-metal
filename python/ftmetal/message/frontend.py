@@ -24,8 +24,8 @@ class BatchFrontendMsg(BaseFrontendMsg):
 
 @dataclass(kw_only=True)
 class ScoredToken:
-    """A sampled token's bytes and log probabilities, with the span of its bytes in the
-    request's output text."""
+    """A sampled token's bytes and log probabilities, with the span of the characters it
+    spells in the request's output text."""
 
     start: int
     end: int
