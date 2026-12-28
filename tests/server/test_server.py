@@ -569,6 +569,13 @@ REFUSED_CASES: list[tuple[str, dict[str, JsonValue], int, str]] = [
         "use tools/tool_choice",
     ),
     ("/v1/chat/completions", {**chat_body(), "logit_bias": {"1": 1.0}}, 400, "logit_bias is not"),
+    ("/v1/chat/completions", {**chat_body(), "logprobs": True}, 400, "logprobs is not"),
+    (
+        "/v1/chat/completions",
+        {**chat_body(), "logprobs": True, "top_logprobs": 3},
+        400,
+        "logprobs is not",
+    ),
     (
         "/v1/chat/completions",
         {**chat_body(), "response_format": {"type": "json_object"}},
@@ -610,6 +617,17 @@ def test_invalid_requests_are_refused(
 ) -> None:
     response = client.post(route, json=body)
     assert response.status_code == status_code and error in response.text
+
+@pytest.mark.parametrize(
+    "extra",
+    [{"logprobs": False}, {"top_logprobs": 0}, {"logprobs": False, "top_logprobs": None}],
+)
+def test_requests_that_ask_for_no_logprobs_are_served(
+    client: TestClient, extra: dict[str, JsonValue]
+) -> None:
+    response = client.post("/v1/chat/completions", json={**chat_body(), **extra})
+    assert response.status_code == 200, response.text
+
 
 
 # (headers, route, status): a server started with --api-key secret
