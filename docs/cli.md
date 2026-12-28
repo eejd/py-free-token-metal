@@ -51,8 +51,9 @@ grammar constrains the call, thinking on or off, and `parallel_tool_calls` is ho
 Without it only a single tool can be forced, with thinking disabled. Anything else is HTTP 400
 with `code` `unsupported_tool_choice` or `invalid_tool_choice`. A forced reply is sent once the
 call is whole: a stop string before that is `incomplete_tool_choice` (400), a reply without the
-call is `tool_choice_generation_error` (500), and a reply cut by `max_tokens` finishes with
-`length` and no tool call. On a stream these arrive as an error chunk. `/v1/responses` and
+call is `tool_choice_generation_error` (500), and a reply `max_tokens` cuts before the call is
+complete finishes with `length` and no tool call. Tool schemas over 64 KiB or 512 properties,
+and property names holding `<`, `>` or a newline, are refused. On a stream these arrive as an error chunk. `/v1/responses` and
 `/v1/messages` do not force calls.
 
 ## ftm shell

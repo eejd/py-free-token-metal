@@ -49,7 +49,7 @@ from .tool_constraints import (
     GENERATION_CODE,
     INCOMPLETE_CODE,
     ForcedToolCall,
-    holds_forced_call,
+    forced_calls,
 )
 
 
@@ -487,7 +487,42 @@ async def prerender_error(spec: GenSpec, state: Any) -> GenerationError | None:
     return None
 
 
-def _make_reasoning_parser(spec: GenSpec, state: Any) -> ReasoningParser | None:
+class ForcedReasoningSplit:
+    """Reasoning up to the first </think>, then everything as it is: a ReasoningParser for a
+    forced call, whose arguments may quote any marker."""
+
+    END = "</think>"
+
+    def __init__(self) -> None:
+        self.held = ""
+        self.ended = False
+
+    def parse_stream_chunk(self, chunk_text: str) -> tuple[str, str]:
+        if self.ended:
+            return "", chunk_text
+        text = self.held + chunk_text
+        reasoning, end, content = text.partition(self.END)
+        if end:
+            self.held, self.ended = "", True
+            return reasoning, content
+        hold = next(
+            (n for n in range(len(self.END) - 1, 0, -1) if text.endswith(self.END[:n])), 0
+        )
+        self.held = text[len(text) - hold :]
+        return text[: len(text) - hold], ""
+
+    def flush(self) -> tuple[str, str]:
+        held, self.held = self.held, ""
+        return held, ""
+
+    def parse_non_stream(self, full_text: str) -> tuple[str, str]:
+        reasoning, _, content = full_text.partition(self.END)
+        return reasoning, content
+
+
+def _make_reasoning_parser(
+    spec: GenSpec, state: Any
+) -> ReasoningParser | ForcedReasoningSplit | None:
     """Build a reasoning parser for this generation, or None if the server has no
     reasoning parser configured. ``force_reasoning`` matches the encode-side
     thinking mode so chat-mode content is never mislabeled as reasoning."""
@@ -497,12 +532,9 @@ def _make_reasoning_parser(spec: GenSpec, state: Any) -> ReasoningParser | None:
         return None
     parser_name = getattr(state.config, "reasoning_parser", None)
     if spec.forced_call is not None:
-        # The forced call's reasoning ends at the first </think>, or there is none. The model's
-        # own parser may also end it at a <tool_call> the thinking only mentions; "glm" is the
-        # plain think-tag split.
-        if not spec.forced_call.thinking or not parser_name:
-            return None
-        return ReasoningParser("glm", force_reasoning=True)
+        # The grammar ends a forced call's reasoning at the first </think>, or admits none,
+        # whatever the model's reasoning parser does with the markers after it.
+        return ForcedReasoningSplit() if spec.forced_call.thinking else None
     if parser_name == "qwen3":
         # The qwen3 chat template opens an implicit <think> (thinking on) unless
         # enable_thinking is false, so the model emits only the closing </think>. Mirror the
@@ -575,8 +607,6 @@ def _parse_tool_response(
     spec: GenSpec,
     state: Any,
 ) -> tuple[str, list[ToolCallItem]] | None:
-    if spec.tool_opener:
-        text = spec.tool_opener + text
     if not spec.parse_tools:
         return None
     if not any(tag in text for tag in TOOLS_TAG_LIST):
@@ -601,15 +631,9 @@ def _settle_forced_call(
     forced = spec.forced_call
     assert forced is not None
     full = (spec.tool_opener or "") + text
-    if holds_forced_call(full, forced, completed):
-        parsed = _parse_tool_response(text, spec, state)
-        if parsed is not None:
-            content, calls = parsed
-            if {call.name for call in calls} <= forced.names and (
-                not forced.single or len(calls) == 1
-            ):
-                reason = "length" if finish_reason == "length" else "tool_calls"
-                return content if content.strip() else "", calls, reason
+    calls = forced_calls(full, forced, completed)
+    if calls is not None:
+        return "", calls, "length" if finish_reason == "length" else "tool_calls"
     if finish_reason == "length":
         content = full.partition(CALL_OPENING)[0]
         return content if content.strip() else "", [], "length"

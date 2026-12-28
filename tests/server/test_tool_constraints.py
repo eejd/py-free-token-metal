@@ -3,6 +3,7 @@ tool not offered still writes the forced call, on its own and through the real s
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import mlx.core as mx
@@ -19,7 +20,7 @@ from ftmetal.server.tool_constraints import (
     ForcedToolCompiler,
     ToolChoiceRefusal,
     forced_tool_call,
-    holds_forced_call,
+    forced_calls,
 )
 from ftmetal.tokenizer import TokenizeManager, load_eos_token_ids
 from tiny_model import TINY_TEXT_CONFIG, build_reference, reference_greedy, save_checkpoint
@@ -110,8 +111,8 @@ def test_the_grammar_holds_an_adversarial_model_to_the_forced_call(
     call = text.rpartition("</think>")[2]
     assert call.strip().startswith(tuple(f"<tool_call>\n<function={name}>\n" for name in offered))
     assert "delete_all" not in call
-    assert holds_forced_call(call, forced, completed=True)
-    assert not holds_forced_call(call, forced, completed=False)
+    assert forced_calls(call, forced, completed=True) is not None
+    assert forced_calls(call, forced, completed=False) is None
 
 
 @pytest.mark.parametrize(
@@ -127,9 +128,9 @@ def test_the_grammar_holds_an_adversarial_model_to_the_forced_call(
 )
 def test_only_whole_offered_calls_count(text: str, parallel: bool | None, held: bool) -> None:
     forced = ForcedToolCall(
-        names=frozenset({"get_weather", "get_time"}), single=parallel is False
+        names=frozenset({"get_weather", "get_time"}), single=parallel is False, tools=TOOLS
     )
-    assert holds_forced_call(text, forced, completed=False) == held
+    assert (forced_calls(text, forced, completed=False) is not None) == held
 
 
 def test_an_uncompilable_schema_is_refused_without_quoting_it(tiny_model_dir: Path) -> None:
@@ -174,6 +175,170 @@ def test_a_forced_row_runs_beside_an_ordinary_one_in_the_scheduler(tiny_model_di
     assert call[-1].finished and call[-1].finish_reason == "stop" and call[-1].tool_completed
     assert call[-1].token in eos
     text = tokenizer.decode([event.token for event in call[:-1]], skip_special_tokens=False)
-    assert holds_forced_call(text, forced, completed=True), text
+    assert forced_calls(text, forced, completed=True) is not None, text
+    scheduler.cache_manager.check_integrity()
+    assert scheduler.table_manager.available_size == 2
+
+
+# A directory holding a real Qwen3.5 tokenizer, template and configs (no weights needed).
+QWEN_TOKENIZER_DIR = os.environ.get("FTMETAL_TEST_QWEN_TOKENIZER_DIR")
+
+
+@pytest.fixture(params=["tiny", "qwen"])
+def grammar_model_dir(request: pytest.FixtureRequest, tiny_model_dir: Path) -> Path:
+    if request.param == "tiny":
+        return tiny_model_dir
+    if QWEN_TOKENIZER_DIR is None:
+        pytest.skip("FTMETAL_TEST_QWEN_TOKENIZER_DIR is not set")
+    return Path(QWEN_TOKENIZER_DIR)
+
+
+def grammar_takes(forced: ForcedToolCall, model_dir: Path, text: str) -> bool:
+    """Whether the grammar admits every token of text and may end after them."""
+    tokenizer = TokenizeManager(str(model_dir)).tokenizer
+    assert forced.grammar is not None
+    row = forced.grammar.new_row()
+    ids = tokenizer.encode(text, add_special_tokens=False).ids
+    return all(row.accept(token) for token in ids) and row.completed
+
+
+SEARCH_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "now",
+            "parameters": {"type": "object", "properties": {"zone": {"type": "string"}}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "find",
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+            },
+        },
+    },
+]
+NOW = "<tool_call>\n<function=now>\n</function>\n</tool_call>"
+FIND = "<tool_call>\n<function=find>\n<parameter=query>\nx\n</parameter>\n</function>\n</tool_call>"
+# (text after the prompt, whether a required, parallel forced call may be exactly this)
+SPELLINGS = [
+    # The form the Qwen3.5 template renders for a call without arguments.
+    (NOW, True),
+    (FIND, True),
+    (FIND + "\n" + NOW, True),
+    (FIND + "\n" + NOW + "\n", True),
+    ("<tool_call>\n<function=find>\n</function>\n</tool_call>", False),
+    # Later calls are held to the same format as the first.
+    (FIND + "\n<tool_call> <function=find>\n</function>\n</tool_call>", False),
+    (FIND + "\n<tool_call>\n\n<function=find>\n</function>\n</tool_call>", False),
+    (FIND + "\nThat was a <tool_call> block.", False),
+]
+
+
+@pytest.mark.parametrize(("text", "taken"), SPELLINGS)
+def test_every_forced_call_is_held_to_the_template_format(
+    grammar_model_dir: Path, text: str, taken: bool
+) -> None:
+    forced = compile_forced(grammar_model_dir, "required", tools=SEARCH_TOOLS)
+    assert grammar_takes(forced, grammar_model_dir, text) == taken
+
+
+def test_a_named_call_takes_the_template_form_without_arguments(grammar_model_dir: Path) -> None:
+    choice = {"type": "function", "function": {"name": "now"}}
+    forced = compile_forced(grammar_model_dir, choice, tools=SEARCH_TOOLS)
+    assert grammar_takes(forced, grammar_model_dir, NOW)
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"type": "object", "properties": {"a>b": {"type": "string"}}},
+        {"type": "object", "properties": {"a\nb": {"type": "string"}}},
+        {"type": "object", "properties": {f"p{i}": {"type": "string"} for i in range(2000)}},
+        {"type": "object", "properties": {"mode": {"enum": ["x" * 100_000]}}},
+    ],
+)
+def test_schemas_the_server_cannot_hold_to_are_refused(
+    tiny_model_dir: Path, schema: dict[str, object]
+) -> None:
+    tools = [{"type": "function", "function": {"name": "f", "parameters": schema}}]
+    with pytest.raises(ToolChoiceRefusal) as refused:
+        compile_forced(tiny_model_dir, "required", tools=tools)
+    assert (refused.value.code, refused.value.param) == ("unsupported_tool_choice", "tools")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # A reply cut inside a value that quotes the closing tags.
+        "<tool_call>\n<function=write>\n<parameter=content>\nEnd with </function>\n</tool_call>"
+        " and then",
+        "<tool_call>\n<function=write>\n<parameter=content>\nx\n</function>\n</tool_call>",
+        "Sure. <tool_call>\n<function=write>\n</function>\n</tool_call>",
+    ],
+)
+def test_without_a_grammar_only_a_bare_closed_call_counts(text: str) -> None:
+    tools = [{"type": "function", "function": {"name": "write"}}]
+    forced = ForcedToolCall(names=frozenset({"write"}), single=True, tools=tools)
+    assert forced_calls(text, forced, completed=False) is None
+
+
+class BrokenMatcher:
+    def fill_next_token_bitmask(self, bitmask: object) -> bool:
+        raise RuntimeError("matcher failure")
+
+    def accept_token(self, token: int) -> bool:
+        raise RuntimeError("matcher failure")
+
+
+def test_a_matcher_error_fails_only_its_request(tiny_model_dir: Path) -> None:
+    forced = compile_forced(tiny_model_dir, "required")
+    assert forced.grammar is not None
+    row = forced.grammar.new_row()
+    row.matcher = BrokenMatcher()
+    row.mask(mx.zeros(forced.grammar.vocab_size))
+    assert not row.accept(0)
+
+
+@pytest.mark.parametrize("abort_after", [1, 2, 6])
+def test_cancelling_a_forced_row_mid_call_frees_it(
+    tiny_model_dir: Path, abort_after: int
+) -> None:
+    tokenizer = TokenizeManager(str(tiny_model_dir)).tokenizer
+    model = build_reference(
+        seed=17, text_config={**TINY_TEXT_CONFIG, "vocab_size": tokenizer.get_vocab_size()}
+    )
+    save_checkpoint(model, tiny_model_dir, quantization=None)
+    forced = compile_forced(tiny_model_dir, NAMED_TIME)
+    config = EngineConfig(
+        model_path=str(tiny_model_dir),
+        dtype=mx.float32,
+        max_running_req=2,
+        page_size=4,
+        num_page_override=128,
+        max_extend_tokens_override=32,
+    )
+    eos = load_eos_token_ids(str(tiny_model_dir), tokenizer)
+    scheduler = Scheduler(config, eos_token_ids=eos)
+    prompt = np.arange(1, 10, dtype=np.int32)
+    scheduler.add_request(0, prompt, SamplingParams(max_tokens=12, ignore_eos=True))
+    scheduler.add_request(1, prompt, SamplingParams(max_tokens=200, tool_grammar=forced.grammar))
+    data = None
+    events = []
+    for _ in range(abort_after):
+        data = scheduler.overlap_loop(data)
+        events += scheduler.take_results()
+    scheduler.abort_request(1)
+    seen = len([event for event in events if event.uid == 1])
+    while scheduler.runnable or data is not None:
+        data = scheduler.overlap_loop(data)
+        events += scheduler.take_results()
+    assert len([event for event in events if event.uid == 1]) == seen
+    plain = [event.token for event in events if event.uid == 0]
+    assert plain == reference_greedy(model, prompt.tolist(), 12)[1]
     scheduler.cache_manager.check_integrity()
     assert scheduler.table_manager.available_size == 2

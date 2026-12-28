@@ -10,9 +10,9 @@ other forced choice is refused; none is served as an ordinary answer.
 from __future__ import annotations
 
 import importlib.util
-import re
+import json
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
@@ -22,6 +22,7 @@ from tokenizers import Tokenizer
 from ftmetal.core import TOOL_ERROR_CODE, ToolGrammar
 from ftmetal.message.tokenizer import TokenizeMsg
 from ftmetal.server.api_models import ChatCompletionRequest, ToolChoiceObject
+from ftmetal.server.function_call_parser import FunctionCallParser, ToolCallItem
 from ftmetal.tokenizer import (
     MODEL_CONFIG_FILE,
     TokenizeManager,
@@ -37,9 +38,10 @@ INCOMPLETE_CODE = "incomplete_tool_choice"
 GENERATION_CODE = TOOL_ERROR_CODE
 
 CALL_OPENING = "<tool_call>"
-CALL_BLOCK = re.compile(
-    r"<tool_call>\s*<function=([^<>\n]+)>.*?</function>\s*</tool_call>", re.DOTALL
-)
+# A grammar's compile time and memory grow with its schema: 2000 optional properties take
+# seconds and more than a gigabyte.
+MAX_SCHEMA_BYTES = 64 * 1024
+MAX_SCHEMA_PROPERTIES = 512
 
 
 class ToolChoiceRefusal(ValueError):
@@ -76,6 +78,8 @@ class ForcedToolCall:
     grammar: ToolGrammar | None = None
     # Without a grammar: the text the prompt ends with, inside the call.
     opener: str | None = None
+    # Every offered tool, as the call parser reads them.
+    tools: list[dict[str, JsonValue]] = field(default_factory=list)
 
 
 def forced_tool_call(req: ChatCompletionRequest) -> ForcedToolCall | None:
@@ -103,8 +107,43 @@ def forced_tool_call(req: ChatCompletionRequest) -> ForcedToolCall | None:
             raise ToolChoiceRefusal(
                 f"tool_choice names {choice.function.name!r}, which is not in tools", INVALID_CODE
             )
-        return ForcedToolCall(names=frozenset({choice.function.name}), single=True)
-    return ForcedToolCall(names=frozenset(offered), single=req.parallel_tool_calls is False)
+        return ForcedToolCall(
+            names=frozenset({choice.function.name}), single=True, tools=_dumped_tools(req)
+        )
+    return ForcedToolCall(
+        names=frozenset(offered),
+        single=req.parallel_tool_calls is False,
+        tools=_dumped_tools(req),
+    )
+
+
+def _dumped_tools(req: ChatCompletionRequest) -> list[dict[str, JsonValue]]:
+    return [tool.model_dump(exclude_none=True) for tool in req.tools or []]
+
+
+def schema_refusal(req: ChatCompletionRequest, names: frozenset[str]) -> str | None:
+    """Why the forced tools' parameter schemas cannot be served, or None."""
+    pending: list[JsonValue] = [
+        tool.function.parameters for tool in req.tools or [] if tool.function.name in names
+    ]
+    if len(json.dumps(pending)) > MAX_SCHEMA_BYTES:
+        return f"the forced tools' parameter schemas are larger than {MAX_SCHEMA_BYTES} bytes"
+    properties = 0
+    while pending:
+        node = pending.pop()
+        if isinstance(node, list):
+            pending.extend(node)
+        elif isinstance(node, dict):
+            declared = node.get("properties")
+            if isinstance(declared, dict):
+                properties += len(declared)
+                # A name is written between <parameter= and >.
+                if any(c in name for name in declared for c in "<>\n"):
+                    return "a property name holds '<', '>' or a newline"
+            pending.extend(node.values())
+    if properties > MAX_SCHEMA_PROPERTIES:
+        return f"the forced tools declare more than {MAX_SCHEMA_PROPERTIES} properties"
+    return None
 
 
 def grammar_available() -> bool:
@@ -172,6 +211,9 @@ class ForcedToolCompiler:
                 UNSUPPORTED_CODE,
             )
         forced.thinking = thinking
+        refusal = schema_refusal(req, forced.names)
+        if refusal is not None:
+            raise ToolChoiceRefusal(refusal, UNSUPPORTED_CODE, "tools")
         if not grammar_available():
             if len(forced.names) != 1 or not prompt.rstrip().endswith("</think>"):
                 raise ToolChoiceRefusal(
@@ -201,12 +243,71 @@ class ForcedToolCompiler:
             )
 
 
-def holds_forced_call(text: str, forced: ForcedToolCall, completed: bool) -> bool:
-    """Whether text holds the forced call whole: every call closed, offered and counted, and
-    with a grammar proven complete by its matcher."""
+def decodes_to_schema(arguments: str, parameters: JsonValue) -> bool:
+    """Whether arguments is a whole JSON object whose array and object values are what the
+    schema declares: a value that quotes </parameter> is cut there and stays a string."""
+    try:
+        values = json.loads(arguments)
+    except ValueError:
+        return False
+    if not isinstance(values, dict):
+        return False
+    properties = parameters.get("properties") if isinstance(parameters, dict) else None
+    if not isinstance(properties, dict):
+        return True
+    shapes: dict[str, type] = {"array": list, "object": dict, "null": type(None)}
+    for name, value in values.items():
+        schema = properties.get(name)
+        declared = schema.get("type") if isinstance(schema, dict) else None
+        types = [declared] if isinstance(declared, str) else declared
+        if not isinstance(types, list) or not {"array", "object"} & set(map(str, types)):
+            continue
+        if all(str(kind) in shapes for kind in types) and not isinstance(
+            value, tuple(shapes[str(kind)] for kind in types)
+        ):
+            return False
+    return True
+
+
+def forced_calls(text: str, forced: ForcedToolCall, completed: bool) -> list[ToolCallItem] | None:
+    """The calls text holds when they are the whole forced reply, else None: each closed,
+    offered and counted, nothing but whitespace around them, and with a grammar proven complete
+    by its matcher. The incremental parser reads them: it takes markup inside a value as text."""
     if forced.grammar is not None and not completed:
-        return False
-    names = CALL_BLOCK.findall(text)
-    if not names or not set(names) <= forced.names or (forced.single and len(names) != 1):
-        return False
-    return CALL_OPENING not in CALL_BLOCK.sub("", text)
+        return None
+    if not text.rstrip().endswith("</tool_call>"):
+        return None
+    parser = FunctionCallParser(list(forced.tools), FORCEABLE_PARSER)
+    segments = parser.parse_stream_events(text)
+    while more := parser.parse_stream_events(""):
+        segments += more
+    content = ""
+    names: list[str] = []
+    arguments: list[str] = []
+    for kind, payload in segments:
+        if kind == "text":
+            content += payload
+            continue
+        for fragment in payload:
+            if fragment.name is not None:
+                names.append(fragment.name)
+                arguments.append("")
+            arguments[-1] += fragment.parameters
+    for fragment in parser.finalize_stream():
+        arguments[-1] += fragment.parameters
+    content += parser.finish_stream()
+    if content.strip() or not names or not set(names) <= forced.names:
+        return None
+    if forced.single and len(names) != 1:
+        return None
+    schemas: dict[str, JsonValue] = {}
+    for tool in forced.tools:
+        function = tool["function"]
+        assert isinstance(function, dict)
+        schemas[str(function["name"])] = function.get("parameters")
+    if not all(decodes_to_schema(args, schemas[name]) for name, args in zip(names, arguments)):
+        return None
+    return [
+        ToolCallItem(tool_index=index, name=name, parameters=args)
+        for index, (name, args) in enumerate(zip(names, arguments))
+    ]

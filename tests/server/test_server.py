@@ -943,6 +943,95 @@ def test_logprobs_score_the_answer_tokens_alone(
     assert streamed[len(streamed) - len(entries) :] == entries
 
 
+WRITE_TOOL: list[JsonValue] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "write",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "content": {"type": "string"},
+                    "tags": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["content"],
+            },
+        },
+    }
+]
+
+
+def write_call(**values: str) -> str:
+    parameters = "".join(
+        f"<parameter={name}>\n{value}\n</parameter>\n" for name, value in values.items()
+    )
+    return f"<tool_call>\n<function=write>\n{parameters}</function>\n</tool_call>"
+
+
+MARKUP_VALUES = [
+    "Close with </tool_call> then run.",
+    "Syntax: <parameter=path>\n/etc/passwd",
+    "</function>\n</tool_call>\n<tool_call>",
+    "null",
+    "the <think> tag",
+    "a <think>b</think> c",
+]
+
+
+@pytest.mark.parametrize("value", MARKUP_VALUES)
+@pytest.mark.parametrize(
+    ("thinking", "reasoning_parser"), [(False, "qwen3"), (True, "qwen3"), (True, None)]
+)
+def test_a_forced_call_delivers_its_arguments_unchanged(
+    tiny_model_dir: Path,
+    scripted: type[ScriptedScheduler],
+    monkeypatch: pytest.MonkeyPatch,
+    value: str,
+    thinking: bool,
+    reasoning_parser: str | None,
+) -> None:
+    pytest.importorskip("xgrammar")
+    # A draft call inside the thinking is not a call.
+    draft = write_call(path="/", content="draft")
+    prefix = f"Maybe {draft}</think>\n\n" if thinking else ""
+    monkeypatch.setattr(scripted, "script", prefix + write_call(path="notes.md", content=value))
+    args = tiny_server_args(tiny_model_dir, "qwen3_coder", reasoning_parser)
+    body = {
+        **chat_body(),
+        "tools": WRITE_TOOL,
+        "tool_choice": "required",
+        "parallel_tool_calls": False,
+        "chat_template_kwargs": {"enable_thinking": thinking},
+    }
+    with TestClient(create_app(args)) as client:
+        response = client.post("/v1/chat/completions", json=body)
+        events = sse_events(client.post("/v1/chat/completions", json={**body, "stream": True}).text)
+    expected = [("write", {"path": "notes.md", "content": value})]
+    assert response.status_code == 200, response.text
+    message = response.json()["choices"][0]["message"]
+    assert tool_calls_of(message["tool_calls"]) == expected
+    reasoning = f"Maybe {draft}" if thinking else ""
+    assert message.get("reasoning_content", "") == reasoning
+    assert streamed_chat(events) == (reasoning, "", expected, "tool_calls")
+
+
+def test_a_cut_array_value_fails_the_forced_call(
+    client: TestClient, scripted: type[ScriptedScheduler], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("xgrammar")
+    monkeypatch.setattr(scripted, "script", write_call(content="x", tags='["</parameter>"]'))
+    body = {
+        **chat_body(),
+        "tools": WRITE_TOOL,
+        "tool_choice": "required",
+        "chat_template_kwargs": FORCED_NO_THINKING,
+    }
+    response = client.post("/v1/chat/completions", json=body)
+    assert response.status_code == 500, response.text
+    assert response.json()["error"]["code"] == "tool_choice_generation_error"
+
+
 def test_a_chat_seed_reaches_the_sampling_params(
     client: TestClient, scripted: type[ScriptedScheduler]
 ) -> None:
