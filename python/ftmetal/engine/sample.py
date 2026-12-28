@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 
 import mlx.core as mx
 
-from ftmetal.core import Batch, Req
+from ftmetal.core import Batch, Req, ToolRow
 from ftmetal.env import read_env
 from ftmetal.kernel.sample.sample_tokens import sample_tokens
 
@@ -44,6 +44,8 @@ class BatchSamplingArgs:
     # and the greedy rows, which take the exact argmax.
     global_rows: mx.array | None = None
     greedy_rows: mx.array | None = None
+    # (row, matcher) of every sampled row whose request forces a tool call.
+    constrained_rows: list[tuple[int, ToolRow]] = field(default_factory=list)
 
 
 def apply_top_k(logits: mx.array, top_k: mx.array) -> mx.array:
@@ -93,15 +95,22 @@ class Sampler:
                 if req.output_token_counts is None:
                     req.output_token_counts = mx.zeros(self.vocab_size, dtype=mx.int32)
                 penalized_rows.append((row, req))
+        constrained_rows = self.matcher_rows(batch)
         if all(p.is_greedy for p in params):
-            return BatchSamplingArgs(temperatures=None, penalized_rows=penalized_rows)
+            return BatchSamplingArgs(
+                temperatures=None,
+                penalized_rows=penalized_rows,
+                constrained_rows=constrained_rows,
+            )
         temperatures = [max(0.0 if p.is_greedy else p.temperature, MIN_TEMPERATURE) for p in params]
         top_ks = [
             min(p.top_k, self.vocab_size) if p.top_k >= 1 else self.vocab_size for p in params
         ]
         top_ps = [min(max(p.top_p, MIN_TOP_P), 1.0) for p in params]
         args = BatchSamplingArgs(
-            temperatures=mx.array(temperatures, dtype=mx.float32), penalized_rows=penalized_rows
+            temperatures=mx.array(temperatures, dtype=mx.float32),
+            penalized_rows=penalized_rows,
+            constrained_rows=constrained_rows,
         )
         if any(k != self.vocab_size for k in top_ks):
             args.top_k = mx.array(top_ks, dtype=mx.int32)
@@ -118,6 +127,19 @@ class Sampler:
             if greedy_rows:
                 args.greedy_rows = mx.array(greedy_rows, dtype=mx.int32)
         return args
+
+    def matcher_rows(self, batch: Batch) -> list[tuple[int, ToolRow]]:
+        """The matcher of every constrained row this step samples, made at its first one. The
+        scheduler has accepted the request's earlier tokens: it never overlaps these rows."""
+        rows: list[tuple[int, ToolRow]] = []
+        for row, req in enumerate(batch.reqs):
+            grammar = req.sampling_params.tool_grammar
+            if grammar is None or not req.can_decode:
+                continue
+            if req.tool_row is None:
+                req.tool_row = grammar.new_row()
+            rows.append((row, req.tool_row))
+        return rows
 
     def split_step_keys(self, batch: Batch) -> list[tuple[int, mx.array]]:
         """Advance the key of every seeded row this step samples, in dispatch order; a chunk
@@ -136,8 +158,10 @@ class Sampler:
 
     def sample(self, logits: mx.array, args: BatchSamplingArgs) -> mx.array:
         """logits [rows, vocab] -> int32 [rows]."""
-        if args.penalized_rows:
+        if args.penalized_rows or args.constrained_rows:
             logits = logits.astype(mx.float32)
+            for row, tool_row in args.constrained_rows:
+                logits[row] = tool_row.mask(logits[row])
             for row, req in args.penalized_rows:
                 counts = req.output_token_counts
                 assert counts is not None

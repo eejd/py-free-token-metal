@@ -283,3 +283,29 @@ def test_flush_empties_the_prefix_cache_once_idle(
     if status == "ok":
         assert scheduler.cache_manager.evictable_size == 0
     assert_all_freed(scheduler)
+
+
+def test_a_seed_repeats_through_the_scheduler_whatever_runs_beside_it(tmp_path: Path) -> None:
+    save_checkpoint(build_reference(seed=14), tmp_path, quantization=None)
+    prompt = np.arange(1, 10, dtype=np.int32)
+    seeded = SamplingParams(temperature=1.0, seed=-7, max_tokens=12, ignore_eos=True)
+
+    def run(others: list[SamplingParams]) -> list[list[int]]:
+        scheduler = make_scheduler(tmp_path, max_running_req=4, num_pages=64)
+        every = [*others, seeded]
+        for uid, params in enumerate(every):
+            scheduler.add_request(uid, prompt[: 9 - len(others) + uid], params)
+        events = scheduler.run_until_idle()
+        assert_all_freed(scheduler)
+        return tokens_by_uid(events, list(range(len(every))))
+
+    [alone] = run([])
+    mixed = run(
+        [
+            SamplingParams(temperature=1.0, max_tokens=5, ignore_eos=True),
+            SamplingParams(max_tokens=20, ignore_eos=True),
+            SamplingParams(temperature=0.8, seed=3, max_tokens=9, ignore_eos=True),
+        ]
+    )
+    assert mixed[3] == alone
+    assert len(set(alone)) > 1

@@ -22,7 +22,7 @@ from fastapi import FastAPI
 from pydantic import JsonValue
 from tokenizers import Tokenizer
 
-from ftmetal.core import SamplingParams
+from ftmetal.core import SamplingParams, ToolRow
 from ftmetal.engine.config import EngineConfig
 from ftmetal.message.tokenizer import FlushCacheResultMsg, PromptAdmittedMsg
 from ftmetal.mm.item import MMItem
@@ -70,6 +70,8 @@ class ScriptedScheduler(Scheduler):
         self.flushes = 0
         # uid -> tokens sampled so far
         self.generated: dict[int, int] = {}
+        # uid -> the matcher of a request with a tool grammar, run over its script.
+        self.tool_rows: dict[int, ToolRow] = {}
         ScriptedScheduler.instances.append(self)
 
     @property
@@ -90,6 +92,8 @@ class ScriptedScheduler(Scheduler):
             raise ValueError(f"prompt is too long: {len(input_ids)} tokens")
         self.admitted[uid] = (input_ids.tolist(), sampling_params)
         self.reuse_lens[uid] = reuse_len
+        if sampling_params.tool_grammar is not None:
+            self.tool_rows[uid] = sampling_params.tool_grammar.new_row()
         self.prompt_admissions.append(
             PromptAdmittedMsg(
                 uid=uid, prompt_tokens=len(input_ids), cached_tokens=self.cached_tokens
@@ -146,7 +150,15 @@ class ScriptedScheduler(Scheduler):
                 timings = scripted_timings(len(prompt), self.cached_tokens, self.generated[uid])
             else:
                 timings = None
-            self.results.append(TokenEvent(uid, token, not tokens, finish_reason, timings))
+            tool_row = self.tool_rows.get(uid)
+            tool_completed = False
+            if tool_row is not None:
+                # A script the grammar forbids leaves the matcher where it was.
+                tool_row.accept(token)
+                tool_completed = tool_row.completed
+            self.results.append(
+                TokenEvent(uid, token, not tokens, finish_reason, timings, tool_completed)
+            )
         return None
 
     def prompt_text(self, uid: int) -> str:

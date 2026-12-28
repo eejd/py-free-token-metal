@@ -94,6 +94,7 @@ from ftmetal.server.request_logger import shutdown as shutdown_request_logging
 from ftmetal.server.request_ring import RequestRing
 from ftmetal.server.responses_api import register_responses_routes
 from ftmetal.server.stats import StatsTracker
+from ftmetal.server.tool_constraints import ForcedToolCompiler
 from ftmetal.tokenizer import (
     DetokenizeManager,
     TokenizeManager,
@@ -145,6 +146,8 @@ class FrontendManager:
     max_seq_len: int | None = None
     # /v1/cache/flush waiters by request id; the scheduler owns the deadline.
     flush_futures: dict[str, asyncio.Future[FlushCacheReply]] = field(default_factory=dict)
+    # The grammar compiler of forced tool calls, per loaded model.
+    forced_tools: ForcedToolCompiler = field(default_factory=ForcedToolCompiler)
 
     @property
     def fatal_error(self) -> str | None:

@@ -15,7 +15,7 @@ merges normally.
 | `topic/macports-system-deps` | MLX 0.32.5, Python 3.14, relaxed pins | ours | packaging only, not for upstream |
 | `topic/llama-3.2-reference` | serve `LlamaForCausalLM` (llama3 rope); read a `tokenizer_config.json` chat template | ours | not submitted |
 | `topic/qwen3.5-dense-reference` | serve dense Qwen3.5 as text; `SharedExpert` is `layers/gated_mlp.py:GatedMLP` | ours | not submitted |
-| `topic/forced-tool-choice` | force a `qwen3_coder` tool call via `tool_choice` (prefix; thinking off, one tool, `required` needs exactly one tool); non-stream `</function>` inside a parameter value | ours | not submitted |
+| `topic/forced-tool-choice` | force a `qwen3_coder` tool call via `tool_choice` (grammar extra: `required` or named, thinking on or off; without it an opener for one tool, thinking off); non-stream `</function>` inside a parameter value | ours | not submitted |
 | `topic/chat-logprobs` | chat `logprobs`/`top_logprobs` refused with HTTP 400 instead of ignored; full logprobs not implemented | ours | not submitted |
 
 ## MLX 0.32.5 (upstream pins 0.32.3)

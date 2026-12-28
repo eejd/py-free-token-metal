@@ -234,8 +234,8 @@ class TokenizeManager:
             mode = self.inline_system_mode(msg.tools, kwargs) if policy == "auto" else policy
             messages = normalize_inline_system(messages, mode)
         text = self.render_template(messages, msg.tools, kwargs, add_generation_prompt)
-        if add_generation_prompt and msg.forced_prefix:
-            return text + msg.forced_prefix
+        if add_generation_prompt and msg.tool_opener:
+            return text + msg.tool_opener
         return text
 
     def inline_system_mode(
@@ -488,6 +488,7 @@ class DetokenizeManager:
             swa_used_tokens=msg.swa_used_tokens,
             swa_total_tokens=msg.swa_total_tokens,
             timings=msg.timings,
+            tool_completed=msg.tool_completed,
         )
 
 

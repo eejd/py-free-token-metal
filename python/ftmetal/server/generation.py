@@ -43,6 +43,13 @@ from .reasoning_parser import (
     build_reasoning_parser,
     strip_special_tokens,
 )
+from .tool_constraints import (
+    CALL_OPENING,
+    GENERATION_CODE,
+    INCOMPLETE_CODE,
+    ForcedToolCall,
+    holds_forced_call,
+)
 
 
 class GenerationError(ValueError):
@@ -52,11 +59,26 @@ class GenerationError(ValueError):
     arrives. ``code`` carries the stable class (``UserReply.error_code``) when the failure has
     one, so an adapter can emit it as OpenAI's error ``code`` and clients need not parse prose.
 
-    Subclasses ValueError so every adapter's invalid-request handler maps it to a 400."""
+    Subclasses ValueError so every adapter's invalid-request handler maps it to a 400. A
+    forced tool call's failures, which only Chat Completions raises, also carry the request
+    field at fault and a status of their own."""
 
-    def __init__(self, message: str, code: str | None = None):
+    def __init__(
+        self,
+        message: str,
+        code: str | None = None,
+        *,
+        param: str | None = None,
+        status_code: int = 400,
+    ):
         super().__init__(message)
         self.code = code
+        self.param = param
+        self.status_code = status_code
+
+    @property
+    def error_type(self) -> str:
+        return "server_error" if self.status_code >= 500 else "invalid_request_error"
 
 
 # --------------------------------------------------------------------------- #
@@ -201,8 +223,13 @@ class GenSpec:
         None  # tools for FunctionCallParser; None disables parsing
     )
     inline_system_policy: str | None = None
-    # Text the prompt ends with after the generation prompt (a forced tool call's opener).
-    forced_prefix: str | None = None
+    # The calls a forced tool_choice accepts; None when it forces none.
+    forced_call: ForcedToolCall | None = None
+
+    @property
+    def tool_opener(self) -> str | None:
+        """Text the prompt ends with after the generation prompt, inside a forced call."""
+        return None if self.forced_call is None else self.forced_call.opener
 
     @property
     def parse_tools(self) -> bool:
@@ -374,7 +401,7 @@ async def submit_generation(spec: GenSpec, state: Any) -> int:
             tools=spec.template_tools,
             images=images,
             inline_system_policy=spec.inline_system_policy,
-            forced_prefix=spec.forced_prefix,
+            tool_opener=spec.tool_opener,
         )
     )
     return uid
@@ -440,7 +467,7 @@ async def prerender_error(spec: GenSpec, state: Any) -> GenerationError | None:
         chat_template_kwargs=spec.chat_template_kwargs,
         tools=spec.template_tools,
         inline_system_policy=spec.inline_system_policy,
-        forced_prefix=spec.forced_prefix,
+        tool_opener=spec.tool_opener,
     )
     try:
         manager = await asyncio.to_thread(build)
@@ -457,11 +484,18 @@ def _make_reasoning_parser(spec: GenSpec, state: Any) -> ReasoningParser | None:
     """Build a reasoning parser for this generation, or None if the server has no
     reasoning parser configured. ``force_reasoning`` matches the encode-side
     thinking mode so chat-mode content is never mislabeled as reasoning."""
-    if spec.forced_prefix:
+    if spec.tool_opener:
         # The prompt already opened a tool call, so the continuation is arguments: a literal
         # <think> inside one must not switch the reasoning parser on.
         return None
     parser_name = getattr(state.config, "reasoning_parser", None)
+    if spec.forced_call is not None:
+        # The forced call's reasoning ends at the first </think>, or there is none. The model's
+        # own parser may also end it at a <tool_call> the thinking only mentions; "glm" is the
+        # plain think-tag split.
+        if not spec.forced_call.thinking or not parser_name:
+            return None
+        return ReasoningParser("glm", force_reasoning=True)
     if parser_name == "qwen3":
         # The qwen3 chat template opens an implicit <think> (thinking on) unless
         # enable_thinking is false, so the model emits only the closing </think>. Mirror the
@@ -534,8 +568,8 @@ def _parse_tool_response(
     spec: GenSpec,
     state: Any,
 ) -> tuple[str, list[ToolCallItem]] | None:
-    if spec.forced_prefix:
-        text = spec.forced_prefix + text
+    if spec.tool_opener:
+        text = spec.tool_opener + text
     if not spec.parse_tools:
         return None
     if not any(tag in text for tag in TOOLS_TAG_LIST):
@@ -545,6 +579,52 @@ def _parse_tool_response(
     if not result.calls:
         return None
     return result.normal_text, result.calls
+
+
+def _settle_forced_call(
+    text: str,
+    spec: GenSpec,
+    state: Any,
+    finish_reason: str,
+    matched_stop: str | None,
+    completed: bool,
+) -> tuple[str, list[ToolCallItem], str]:
+    """(content, calls, finish reason) of a finished forced-call generation. A truncated one
+    claims no call; any other end without the call fails the request."""
+    forced = spec.forced_call
+    assert forced is not None
+    full = (spec.tool_opener or "") + text
+    if holds_forced_call(full, forced, completed):
+        parsed = _parse_tool_response(text, spec, state)
+        if parsed is not None:
+            content, calls = parsed
+            if {call.name for call in calls} <= forced.names and (
+                not forced.single or len(calls) == 1
+            ):
+                reason = "length" if finish_reason == "length" else "tool_calls"
+                return content if content.strip() else "", calls, reason
+    if finish_reason == "length":
+        content = full.partition(CALL_OPENING)[0]
+        return content if content.strip() else "", [], "length"
+    if matched_stop is not None:
+        raise GenerationError(
+            "generation reached a stop string before the forced tool call was complete",
+            INCOMPLETE_CODE,
+            param="tool_choice",
+        )
+    raise GenerationError(
+        "the model did not write the forced tool call",
+        GENERATION_CODE,
+        param="tool_choice",
+        status_code=500,
+    )
+
+
+def _reply_error(ack: Any) -> GenerationError:
+    code = getattr(ack, "error_code", None)
+    if code == GENERATION_CODE:
+        return GenerationError(ack.error, code, param="tool_choice", status_code=500)
+    return GenerationError(ack.error, code)
 
 
 def _valid_json(text: str) -> bool:
@@ -703,7 +783,8 @@ async def _generate_events_impl(
     specials = _leaked_special_tokens(state)
 
     tool_parser: FunctionCallParser | None = None
-    if parse_tools:
+    # A forced call is emitted only once accepted, so its content is buffered to the end.
+    if parse_tools and spec.forced_call is None:
         try:
             candidate = _make_tool_parser(spec, state)
         except ValueError:
@@ -788,19 +869,15 @@ async def _generate_events_impl(
                     )
         return out
 
-    # The forced opener is routed only once the engine acks its first step, so no tool event
-    # precedes an engine error and TTFT is measured on real output.
-    forced_pending = spec.forced_prefix if tool_parser is not None else None
     engine_finish_reason: str | None = None
     engine_matched_stop: str | None = None
     timings: dict[str, Any] | None = None
+    tool_completed = False
     async for ack in state.wait_for_ack(uid):
         if getattr(ack, "error", None):
-            raise GenerationError(ack.error, getattr(ack, "error_code", None))
-        if forced_pending:
-            for ev in _route_tool_text(forced_pending):
-                yield ev
-            forced_pending = None
+            raise _reply_error(ack)
+        if ack.completion_tokens_delta:
+            tool_completed = ack.tool_completed
         usage.prompt_tokens += ack.prompt_tokens_delta
         usage.completion_tokens += ack.completion_tokens_delta
         usage.cached_tokens += ack.cached_tokens
@@ -847,7 +924,16 @@ async def _generate_events_impl(
     # Engine reason ("stop"/"length"); a tool call overrides it, but a truncation (length) wins.
     finish_reason = engine_finish_reason or "stop"
 
-    if tool_parser is not None:
+    if spec.forced_call is not None:
+        content, calls, finish_reason = _settle_forced_call(
+            pending, spec, state, finish_reason, engine_matched_stop, tool_completed
+        )
+        content = strip_special_tokens(content, specials)
+        if content:
+            yield ContentDelta(content)
+        if calls:
+            yield ToolCallsDelta(calls)
+    elif tool_parser is not None:
         # End-of-stream drain: let the detector finalize a call cut off mid-arguments
         # (closing fragments keep the client's concatenated JSON valid), close a call
         # whose end marker never arrived (truncated generation), best-effort recover a
@@ -906,9 +992,12 @@ async def _generate_full_impl(uid: int, spec: GenSpec, state: Any) -> GenResult:
     timings: dict[str, Any] | None = None
     engine_finish_reason: str | None = None
     engine_matched_stop: str | None = None
+    tool_completed = False
     async for ack in state.wait_for_ack(uid):
         if getattr(ack, "error", None):
-            raise GenerationError(ack.error, getattr(ack, "error_code", None))
+            raise _reply_error(ack)
+        if ack.completion_tokens_delta:
+            tool_completed = ack.tool_completed
         prompt_tokens += ack.prompt_tokens_delta
         completion_tokens += ack.completion_tokens_delta
         cached_tokens += ack.cached_tokens
@@ -924,8 +1013,11 @@ async def _generate_full_impl(uid: int, spec: GenSpec, state: Any) -> GenResult:
     # Engine reason ("stop"/"length"); a tool call overrides it, but a truncation (length) wins.
     finish_reason = engine_finish_reason or "stop"
     tool_calls: list[ToolCallItem] = []
-    parsed = _parse_tool_response(content_text, spec, state)
-    if parsed is not None:
+    if spec.forced_call is not None:
+        content_text, tool_calls, finish_reason = _settle_forced_call(
+            content_text, spec, state, finish_reason, engine_matched_stop, tool_completed
+        )
+    elif (parsed := _parse_tool_response(content_text, spec, state)) is not None:
         content_text, tool_calls = parsed
         if finish_reason != "length":
             finish_reason = "tool_calls"

@@ -25,7 +25,7 @@ from typing import Literal, NamedTuple
 import mlx.core as mx
 import numpy as np
 
-from ftmetal.core import Batch, Req, SamplingParams, host_ints
+from ftmetal.core import TOOL_ERROR_CODE, Batch, Req, SamplingParams, host_ints
 from ftmetal.engine.config import EngineConfig
 from ftmetal.engine.engine import Engine, ForwardOutput
 from ftmetal.engine.sample import BatchSamplingArgs
@@ -77,6 +77,22 @@ class TokenEvent:
     finished: bool
     finish_reason: Literal["stop", "length"] | None = None
     timings: dict[str, float | int] | None = None
+    # A forced tool call's matcher holds a complete call after this token.
+    tool_completed: bool = False
+    # Set, with finished, when the request failed at this token.
+    error: str | None = None
+
+
+class ToolGrammarMismatch(ValueError):
+    """A tool grammar built for another logit width than the model's."""
+
+
+def has_constrained_row(batch: Batch) -> bool:
+    """Whether the batch samples a forced tool call: its next step's mask needs this token."""
+    return any(
+        req.sampling_params.tool_grammar is not None and not isinstance(req, ChunkedReq)
+        for req in batch.reqs
+    )
 
 
 class Scheduler:
@@ -186,6 +202,9 @@ class Scheduler:
         mm_items, mrope_positions and mrope_delta are its images' tokenizer outputs."""
         assert reuse_len is None or 0 <= reuse_len <= len(input_ids)
         assert not mm_items or self.engine.encoder_cache is not None, "no vision tower"
+        grammar = sampling_params.tool_grammar
+        if grammar is not None and grammar.vocab_size != self.engine.model_config.vocab_size:
+            raise ToolGrammarMismatch("the forced tool call could not be constrained")
         max_output_len = self.engine.max_seq_len - len(input_ids)
         if max_output_len <= 0:
             raise ValueError(
@@ -224,7 +243,12 @@ class Scheduler:
         return self.prefill_manager.runnable or self.decode_manager.runnable
 
     def overlap_loop(self, last_data: ForwardData | None) -> ForwardData | None:
-        """One iteration: launch the next batch, then drain the previous one."""
+        """One iteration: launch the next batch, then drain the previous one. A previous batch
+        with a forced tool call's row is drained first: its matcher must accept that token
+        before the next step's mask."""
+        if last_data is not None and has_constrained_row(last_data.forward_input.batch):
+            self.process_last_data(last_data)
+            self.inflight_data = last_data = None
         forward_input = self.schedule_next_batch()
         ongoing_data = None
         if forward_input is not None:
@@ -309,6 +333,10 @@ class Scheduler:
                             msg.mrope_positions,
                             msg.mrope_delta,
                         )
+                    except ToolGrammarMismatch as exc:
+                        replies.append(
+                            ErrorReplyMsg(uid=msg.uid, error=str(exc), code=TOOL_ERROR_CODE)
+                        )
                     except ValueError as exc:
                         replies.append(
                             ErrorReplyMsg(
@@ -346,6 +374,12 @@ class Scheduler:
             mamba_used_slots, mamba_total_slots = self.mamba_slot_usage() or (0, 0)
             swa_used_tokens, swa_total_tokens = self.swa_token_usage() or (0, 0)
             for event in self.take_results():
+                if event.error is not None:
+                    self.live_uids.discard(event.uid)
+                    replies.append(
+                        ErrorReplyMsg(uid=event.uid, error=event.error, code=TOOL_ERROR_CODE)
+                    )
+                    continue
                 replies.append(
                     DetokenizeMsg(
                         uid=event.uid,
@@ -359,6 +393,7 @@ class Scheduler:
                         swa_used_tokens=swa_used_tokens,
                         swa_total_tokens=swa_total_tokens,
                         timings=event.timings,
+                        tool_completed=event.tool_completed,
                     )
                 )
                 if event.finished:
@@ -541,8 +576,26 @@ class Scheduler:
                 if isinstance(req, ChunkedReq):
                     continue
                 req.append_host(next_token)
+                tool_row = req.tool_row
+                if tool_row is not None and not tool_row.accept(next_token):
+                    logger.warning(f"request {req.uid}: a token its tool grammar forbids")
+                    events.append(
+                        TokenEvent(
+                            req.uid,
+                            next_token,
+                            True,
+                            error="the forced tool call could not be constrained",
+                        )
+                    )
+                    self.decode_manager.remove_req(req)
+                    self.free_req_resources(req)
+                    new_finished.add(req)
+                    continue
                 hit_length = req.generated_len >= req.output_len
-                hit_eos = not req.sampling_params.ignore_eos and next_token in self.eos_token_ids
+                # A matcher closed by its stop token takes no more, ignore_eos or not.
+                hit_eos = (tool_row is not None and tool_row.terminated) or (
+                    not req.sampling_params.ignore_eos and next_token in self.eos_token_ids
+                )
                 finished = hit_length or hit_eos
                 reason = None
                 if finished:
@@ -554,7 +607,10 @@ class Scheduler:
                     if finished or params.timings_per_token or params.stop_strs
                     else None
                 )
-                events.append(TokenEvent(req.uid, next_token, finished, reason, timings))
+                tool_completed = tool_row is not None and tool_row.completed
+                events.append(
+                    TokenEvent(req.uid, next_token, finished, reason, timings, tool_completed)
+                )
                 if finished:
                     self.decode_manager.remove_req(req)
                     self.free_req_resources(req)

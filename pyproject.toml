@@ -43,6 +43,11 @@ dependencies = [
     "pyyaml>=6,<7",
 ]
 
+[project.optional-dependencies]
+# Constrained decoding for forced tool_choice on the qwen3_coder format. xgrammar brings in
+# torch and transformers.
+grammar = ["xgrammar>=0.2.9,<0.3"]
+
 [project.urls]
 Homepage = "https://github.com/FlashML-org/FreeToken-metal"
 Repository = "https://github.com/FlashML-org/FreeToken-metal"

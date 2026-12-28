@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable
@@ -52,6 +53,9 @@ from .generation import (
     timings_block,
 )
 from .request_logger import log_request
+from .tool_constraints import ForcedToolCall, ToolChoiceRefusal, forced_tool_call
+
+logger = logging.getLogger(__name__)
 
 #: The wire superset plus "off", DeepSeek's disable synonym that
 #: effort_toggle_kwargs has always honored.
@@ -208,6 +212,11 @@ async def handle_chat_completion(
             )
 
     try:
+        forced = forced_tool_call(req)
+    except ToolChoiceRefusal as exc:
+        return _tool_choice_refusal(exc, state)
+
+    try:
         default_max_tokens = (
             getattr(state.config, "max_output_tokens", None) or DEFAULT_MAX_OUTPUT_TOKENS
         )
@@ -226,20 +235,18 @@ async def handle_chat_completion(
     except ValueError as exc:
         return create_error_response(str(exc))
 
-    try:
-        forced_prefix = _forced_tool_prefix(
-            req, spec.chat_template_kwargs, getattr(state.config, "tool_call_parser", "llama3")
-        )
-    except ValueError as exc:
-        return create_error_response(str(exc), param="tool_choice")
-    spec.forced_prefix = forced_prefix
-
-    if req.stream:
-        # Non-stream requests already surface render failures as a clean 400
-        # through GenerationError; only the stream path needs the pre-check.
+    spec.forced_call = forced
+    if req.stream or forced is not None:
+        # Non-stream requests already surface render failures as a clean 400 through
+        # GenerationError; a stream, and a forced call's grammar, need the pre-check.
         err = await prerender_error(spec, state)
         if err is not None:
             return create_error_response(str(err), code=err.code)
+    if forced is not None:
+        try:
+            await _compile_forced_call(forced, req, spec, state)
+        except ToolChoiceRefusal as exc:
+            return _tool_choice_refusal(exc, state)
 
     try:
         uid = await submit_generation(spec, state)
@@ -255,7 +262,13 @@ async def handle_chat_completion(
     try:
         result = await generate_full(uid, spec, state, source="/v1/chat/completions")
     except GenerationError as exc:
-        return create_error_response(str(exc), code=exc.code)
+        return create_error_response(
+            str(exc),
+            status_code=exc.status_code,
+            err_type=exc.error_type,
+            param=exc.param,
+            code=exc.code,
+        )
     message: dict[str, Any] = {"role": "assistant", "content": result.content}
     if result.reasoning:
         message["reasoning_content"] = result.reasoning
@@ -330,9 +343,10 @@ async def stream_chat_completion_chunks(
         except GenerationError as exc:
             # Request failed before producing output — emit an error chunk + [DONE] so the
             # client gets a terminal signal instead of a stalled stream.
-            yield _sse(
-                {"error": {"message": str(exc), "type": "invalid_request_error", "code": exc.code}}
-            )
+            error = {"message": str(exc), "type": exc.error_type, "code": exc.code}
+            if exc.param is not None:
+                error["param"] = exc.param
+            yield _sse({"error": error})
             break
         if isinstance(ev, ReasoningDelta):
             yield emit(
@@ -722,45 +736,42 @@ def _should_parse_tools(req: ChatCompletionRequest) -> bool:
     return bool(req.tools) and req.tool_choice != "none"
 
 
-# Tool-call formats whose opener the server can append to the prompt. The opener fixes the
-# called name before the model writes a token, so the name is limited to the offered tools.
-_FORCEABLE_TOOL_PARSERS = frozenset({"qwen3_coder"})
+def _tool_choice_refusal(exc: ToolChoiceRefusal, state: Any) -> JSONResponse:
+    # The message can quote the request's tool names, so the log carries none of it.
+    logger.warning(
+        "refused tool_choice on /v1/chat/completions: param=%s code=%s tool_call_parser=%s",
+        exc.param,
+        exc.code,
+        getattr(state.config, "tool_call_parser", "llama3"),
+    )
+    return create_error_response(str(exc), param=exc.param, code=exc.code)
 
 
-def _forced_tool_prefix(
-    req: ChatCompletionRequest, chat_template_kwargs: dict[str, Any], tool_call_parser: str
-) -> str | None:
-    """The opener that forces a call to the tool ``tool_choice`` selects, or None when
-    ``tool_choice`` forces nothing. Raises ValueError (an HTTP 400) for a forced call the
-    server cannot guarantee."""
-    choice = req.tool_choice
-    if choice is None or choice in ("auto", "none"):
-        return None
-    offered = [tool.function.name for tool in req.tools or []]
-    if isinstance(choice, ToolChoiceObject):
-        name = choice.function.name
-        if name not in offered:
-            raise ValueError(f"tool_choice names {name!r}, which is not in tools")
-    elif len(offered) == 1:  # "required" with one tool
-        name = offered[0]
-    else:
-        raise ValueError(
-            "tool_choice 'required' needs exactly one tool; name the tool in tool_choice"
+async def _compile_forced_call(
+    forced: ForcedToolCall, req: ChatCompletionRequest, spec: GenSpec, state: Any
+) -> None:
+    """Give the request the grammar, or the opener, that holds the model to its forced call."""
+    msg = TokenizeMsg(
+        uid=0,
+        text=spec.messages,
+        sampling_params=spec.sampling_params,
+        chat_template_kwargs=spec.chat_template_kwargs,
+        tools=spec.template_tools,
+        inline_system_policy=spec.inline_system_policy,
+    )
+
+    def build() -> None:
+        state.forced_tools.compile(
+            forced,
+            req,
+            msg,
+            state.frontend_tokenizer(),
+            state.config.model_path,
+            getattr(state.config, "tool_call_parser", "llama3"),
         )
-    if not name or name != name.strip() or any(c in name for c in "<>\n"):
-        # The name is written into the prompt between <function= and >, so it must not
-        # carry a tag delimiter, a newline, or padding the parser would strip.
-        raise ValueError(
-            f"tool name {name!r} cannot be forced: it must be non-empty, with no '<', '>', "
-            "newline or surrounding whitespace"
-        )
-    if tool_call_parser not in _FORCEABLE_TOOL_PARSERS:
-        raise ValueError(
-            f"tool_choice forcing is not supported for tool_call_parser {tool_call_parser!r}"
-        )
-    if chat_template_kwargs.get("enable_thinking") is not False:
-        raise ValueError("tool_choice forcing needs thinking disabled (enable_thinking=false)")
-    return f"<tool_call>\n<function={name}>\n"
+
+    await asyncio.to_thread(build)
+    spec.sampling_params.tool_grammar = forced.grammar
 
 
 def _tool_calls_to_openai(calls: list[ToolCallItem]) -> list[dict[str, Any]]:

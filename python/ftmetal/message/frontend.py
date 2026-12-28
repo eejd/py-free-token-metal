@@ -45,8 +45,9 @@ class UserReply(BaseFrontendMsg):
     finish_reason: FinishReason | None = None
     # The stop string that ended generation; it and everything after it are not emitted.
     matched_stop: str | None = None
-    # DetokenizeMsg.timings passed through.
+    # DetokenizeMsg.timings and tool_completed passed through.
     timings: dict[str, float | int] | None = None
+    tool_completed: bool = False
 
 
 @dataclass(kw_only=True)

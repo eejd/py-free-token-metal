@@ -15,7 +15,7 @@ array, clamped to each request's keys, that the attention backends translate.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Literal, Protocol
 
 import mlx.core as mx
 import numpy as np
@@ -29,6 +29,39 @@ from ftmetal.mm.item import MMGatherRow, MMItem
 
 # A locked prefix-cache match, of the cache type's own handle.
 CacheHandle = RadixCacheHandle | HybridCacheHandle | SWACacheHandle
+
+# The error code of a forced tool call the server failed to produce.
+TOOL_ERROR_CODE = "tool_choice_generation_error"
+
+
+class ToolRow(Protocol):
+    """One request's matcher over the tokens sampled for its forced tool call."""
+
+    @property
+    def completed(self) -> bool:
+        """The tokens so far hold a complete call, so the model may stop."""
+        ...
+
+    @property
+    def terminated(self) -> bool:
+        """A stop token closed the matcher: no token may follow."""
+        ...
+
+    def mask(self, logits: mx.array) -> mx.array:
+        """logits [vocab] with every token the grammar forbids next at -inf."""
+        ...
+
+    def accept(self, token: int) -> bool:
+        """Advance by one sampled token; False when the grammar forbids it."""
+        ...
+
+
+class ToolGrammar(Protocol):
+    """A forced tool call's compiled grammar."""
+
+    vocab_size: int
+
+    def new_row(self) -> ToolRow: ...
 
 
 @dataclass
@@ -47,6 +80,8 @@ class SamplingParams:
     # The request's signed int64 seed: its temperature draws come from the Req's own key
     # sequence instead of MLX's global one. None: unseeded.
     seed: int | None = None
+    # Constrains the sampled tokens to the request's forced tool call; None: unconstrained.
+    tool_grammar: ToolGrammar | None = None
 
     @property
     def is_greedy(self) -> bool:
@@ -132,6 +167,9 @@ class Req:
     # The seeded request's next sampler key, made at its first sampled step and split once
     # per step dispatched; None while the request has no seed or samples greedily.
     sampling_key: mx.array | None = None
+    # The matcher of sampling_params.tool_grammar, made at the first sampled step; None while
+    # the request has no tool grammar.
+    tool_row: ToolRow | None = None
 
     def __post_init__(self) -> None:
         self.input_ids = np.asarray(self.input_ids, dtype=np.int32)
@@ -261,6 +299,9 @@ __all__ = [
     "Req",
     "ReqStats",
     "SamplingParams",
+    "TOOL_ERROR_CODE",
+    "ToolGrammar",
+    "ToolRow",
     "host_floats",
     "host_ints",
 ]
