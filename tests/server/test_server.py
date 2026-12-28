@@ -618,6 +618,17 @@ def test_invalid_requests_are_refused(
     response = client.post(route, json=body)
     assert response.status_code == status_code and error in response.text
 
+@pytest.mark.parametrize(
+    "extra",
+    [{"logprobs": False}, {"top_logprobs": 0}, {"logprobs": False, "top_logprobs": None}],
+)
+def test_requests_that_ask_for_no_logprobs_are_served(
+    client: TestClient, extra: dict[str, JsonValue]
+) -> None:
+    response = client.post("/v1/chat/completions", json={**chat_body(), **extra})
+    assert response.status_code == 200, response.text
+
+
 
 # (headers, route, status): a server started with --api-key secret
 API_KEY_CASES: list[tuple[dict[str, str], str, int]] = [

@@ -182,7 +182,7 @@ async def handle_chat_completion(
         )
     if req.logit_bias is not None:
         return create_error_response("logit_bias is not supported")
-    if req.logprobs or req.top_logprobs is not None:
+    if req.logprobs or req.top_logprobs:
         return create_error_response("logprobs is not supported", param="logprobs")
     if _response_format_unsupported(req.response_format):
         return create_error_response(
