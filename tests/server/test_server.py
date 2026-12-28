@@ -1713,3 +1713,55 @@ def test_the_tokenizer_decoder_is_probed_once_and_off_the_event_loop(
         response = client.post("/v1/chat/completions", json={**chat_body(), "logprobs": True})
         assert response.status_code == 200, response.text
     assert on_loop == [False]
+
+
+THINKING_OVERLAPS = [
+    # Thinking cut off before </think> that runs into a <tool_call>, which ends it: the
+    # content's characters also occur in the reasoning.
+    "Check x<y. Then tool_call. Emit <tool_call>\n<function=tool_call>",
+    # An answer that mentions a think block: the parser moves its first " yes" to reasoning.
+    "plan</think>\n\nSay <think> yes</think> yes",
+]
+
+
+@pytest.mark.parametrize("script", THINKING_OVERLAPS)
+@pytest.mark.parametrize("stream", [False, True])
+def test_logprobs_never_score_a_reasoning_token_as_the_answer(
+    client: TestClient,
+    tiny_model_dir: Path,
+    scripted: type[ScriptedScheduler],
+    monkeypatch: pytest.MonkeyPatch,
+    script: str,
+    stream: bool,
+) -> None:
+    monkeypatch.setattr(scripted, "positional_logprobs", True)
+    monkeypatch.setattr(scripted, "script", script)
+    body = {**chat_body(), "logprobs": True, "stream": stream}
+    response = client.post("/v1/chat/completions", json=body)
+    assert response.status_code == 200, response.text
+    if stream:
+        chunks = [json.loads(event) for event in sse_events(response.text)[:-1]]
+        choices = [choice for chunk in chunks for choice in chunk["choices"]]
+        content = "".join(choice["delta"].get("content", "") for choice in choices)
+        entries = [
+            entry
+            for choice in choices
+            for entry in choice.get("logprobs", {}).get("content", [])
+        ]
+    else:
+        [choice] = response.json()["choices"]
+        content = choice["message"]["content"]
+        entries = choice["logprobs"]["content"]
+    scored = [(int(-entry["logprob"]), bytes(entry["bytes"])) for entry in entries]
+    tokenizer = Tokenizer.from_file(str(tiny_model_dir / "tokenizer.json"))
+    ids = tokenizer.encode(script).ids
+    # A closed think block ends the reasoning at its first </think>; else the <tool_call> does.
+    think_end = tokenizer.token_to_id("</think>")
+    if think_end in ids:
+        answer_from = ids.index(think_end) + 1
+    else:
+        answer_from = len(tokenizer.encode(script.partition("<tool_call>")[0]).ids)
+    assert content, "the script has an answer"
+    assert all(index >= answer_from for index, _ in scored), scored
+    assert b"".join(token for _, token in scored) in content.encode()
+    assert scored and scored[-1][0] == len(ids) - 1

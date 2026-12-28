@@ -669,45 +669,36 @@ class AnswerScores:
     def __init__(self) -> None:
         self.text = ""
         self.tokens: list[ScoredToken] = []
-        # Whether the parser has passed any of the text on as reasoning.
-        self.reasoned = False
-        # How far the content has been matched in the output text, and the matched positions;
-        # None before any content.
-        self.position: int | None = None
+        # How far the output text is accounted for, as reasoning or content, and the positions
+        # the content matched.
+        self.position = 0
         self.kept: set[int] = set()
+        # The next content follows reasoning, or opens the reply: a </think> may precede it.
+        self.after_reasoning = True
 
     def add(self, ack: Any) -> None:
         self.text += ack.incremental_output
         self.tokens += ack.scored_tokens
 
+    def skip(self, reasoning: str) -> None:
+        """Pass over the parser's next piece of reasoning: none of it is content."""
+        if reasoning:
+            self._walk(reasoning)
+            self.after_reasoning = True
+
     def take(self, content: str) -> list[ScoredToken]:
         """The tokens newly inside the content, after content, its next piece."""
         if not content:
             return []
-        if self.position is None:
-            end = self.text.find("</think>")
-            self.position = end + len("</think>") if self.reasoned and end >= 0 else 0
-        # The content is the output text less what the parser dropped, so walk both.
-        matched = 0
+        if self.after_reasoning:
+            # Reasoning is stripped on the right, so only whitespace can precede its </think>,
+            # and that whitespace is not the content's.
+            end = self.text.find("</think>", self.position)
+            if end >= 0 and not self.text[self.position : end].strip():
+                self.position = end + len("</think>")
+            self.after_reasoning = False
+        self.kept.update(self._walk(content))
         position = self.position
-        while matched < len(content) and position < len(self.text):
-            dropped = next(
-                (
-                    marker
-                    for marker in _THINK_MARKERS
-                    if self.text.startswith(marker, position)
-                    and not content.startswith(marker, matched)
-                ),
-                None,
-            )
-            if dropped is not None:
-                position += len(dropped)
-                continue
-            if self.text[position] == content[matched]:
-                self.kept.add(position)
-                matched += 1
-            position += 1
-        self.position = position
         inside = [
             token
             for token in self.tokens
@@ -716,6 +707,30 @@ class AnswerScores:
         ]
         self.tokens = [token for token in self.tokens if token.end > position]
         return inside
+
+    def _walk(self, piece: str) -> list[int]:
+        """Advance over piece, a part of the output text less what the parser dropped; the
+        positions its characters matched."""
+        matched: list[int] = []
+        position = self.position
+        while len(matched) < len(piece) and position < len(self.text):
+            dropped = next(
+                (
+                    marker
+                    for marker in _THINK_MARKERS
+                    if self.text.startswith(marker, position)
+                    and not piece.startswith(marker, len(matched))
+                ),
+                None,
+            )
+            if dropped is not None:
+                position += len(dropped)
+                continue
+            if self.text[position] == piece[len(matched)]:
+                matched.append(position)
+            position += 1
+        self.position = position
+        return matched
 
 
 def _valid_json(text: str) -> bool:
@@ -987,11 +1002,11 @@ async def _generate_events_impl(
         content_delta = ack.incremental_output
         if reasoning_parser is not None and content_delta:
             reasoning_delta, content_delta = reasoning_parser.parse_stream_chunk(content_delta)
+            if scores is not None:
+                scores.skip(reasoning_delta)
             if reasoning_delta:
                 stripped_reasoning = strip_special_tokens(reasoning_delta, specials)
                 if stripped_reasoning:  # a bare special token must not open a thinking block
-                    if scores is not None:
-                        scores.reasoned = True
                     yield ReasoningDelta(stripped_reasoning)
         if content_delta:
             if tool_parser is not None:
@@ -1010,11 +1025,11 @@ async def _generate_events_impl(
     # trailing partial token) so it is not silently dropped.
     if reasoning_parser is not None:
         flush_reasoning, flush_content = reasoning_parser.flush()
+        if scores is not None:
+            scores.skip(flush_reasoning)
         if flush_reasoning:
             stripped_reasoning = strip_special_tokens(flush_reasoning, specials)
             if stripped_reasoning:
-                if scores is not None:
-                    scores.reasoned = True
                 yield ReasoningDelta(stripped_reasoning)
         if flush_content:
             if tool_parser is not None:
@@ -1133,7 +1148,7 @@ async def _generate_full_impl(uid: int, spec: GenSpec, state: Any) -> GenResult:
     content_text = strip_special_tokens(content_text, specials)
     logprobs = None
     if scores is not None:
-        scores.reasoned = bool(reasoning_text)
+        scores.skip(reasoning_text)
         logprobs = scores.take(content_text)
     return GenResult(
         reasoning=strip_special_tokens(reasoning_text, specials).strip(),

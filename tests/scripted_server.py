@@ -46,6 +46,8 @@ class ScriptedScheduler(Scheduler):
     cached_tokens: ClassVar[int] = 0
     # Whether a step or a cache flush raises, which kills the scheduler thread.
     fails: ClassVar[bool] = False
+    # Whether a token's log probability is minus its index, to tell equal tokens apart.
+    positional_logprobs: ClassVar[bool] = False
     # The pools each step reports: used KV pages are the requests admitted so far, used GDN
     # slots the running ones; no GDN pool when its total is 0.
     kv_total_pages: ClassVar[int] = 64
@@ -158,7 +160,8 @@ class ScriptedScheduler(Scheduler):
                 tool_completed = tool_row.completed
             score = None
             if params.logprob_top_n is not None:
-                score = TokenScore(logprob=-0.5, top=[(token, -0.5)][: params.logprob_top_n])
+                logprob = -float(self.generated[uid] - 1) if self.positional_logprobs else -0.5
+                score = TokenScore(logprob=logprob, top=[(token, logprob)][: params.logprob_top_n])
             self.results.append(
                 TokenEvent(
                     uid,
