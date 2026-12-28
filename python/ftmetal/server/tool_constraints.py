@@ -291,6 +291,19 @@ def only_call_blocks(text: str, name: str) -> bool:
     return re.fullmatch(rf"\s*+(?:{block})++", text, re.DOTALL) is not None
 
 
+def whole_calls(text: str, names: frozenset[str]) -> bool:
+    """Whether text is nothing but calls of names in which each </parameter> is followed by the
+    next parameter or the end of the function: a constrained string's grammar can admit
+    </parameter> inside the value, where the parser would cut it."""
+    offered = "|".join(map(re.escape, names))
+    block = (
+        rf"<tool_call>\s*+<function=(?:{offered})>\s*+"
+        r"(?:<parameter=[^<>\n]+>(?:(?!</parameter>).)*+</parameter>\s*+)*+"
+        r"</function>\s*+</tool_call>\s*+"
+    )
+    return re.fullmatch(rf"\s*+(?:{block})++", text, re.DOTALL) is not None
+
+
 def parser_tools(forced: ForcedToolCall) -> list[dict[str, JsonValue]]:
     """The offered tools as the call parser types their values: it reads a plain type, so a
     nullable or one-element type list is collapsed to its type. A nullable string stays, for
@@ -348,7 +361,7 @@ def forced_calls(text: str, forced: ForcedToolCall, completed: bool) -> list[Too
     offered and counted, nothing but whitespace around them, and with a grammar proven complete
     by its matcher, without one only blocks of the one forced name."""
     if forced.grammar is not None:
-        if not completed or not text.rstrip().endswith("</tool_call>"):
+        if not completed or not whole_calls(text, forced.names):
             return None
     elif len(forced.names) != 1 or not only_call_blocks(text, next(iter(forced.names))):
         return None

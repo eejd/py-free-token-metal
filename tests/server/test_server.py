@@ -1032,6 +1032,39 @@ def test_a_cut_array_value_fails_the_forced_call(
     assert response.json()["error"]["code"] == "tool_choice_generation_error"
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_cut_constrained_string_fails_the_forced_call(
+    client: TestClient,
+    scripted: type[ScriptedScheduler],
+    monkeypatch: pytest.MonkeyPatch,
+    stream: bool,
+) -> None:
+    pytest.importorskip("xgrammar")
+    monkeypatch.setattr(scripted, "script", write_call(content="Keep this </parameter> and this"))
+    schema = {
+        "type": "object",
+        "properties": {"content": {"type": "string", "maxLength": 200}},
+        "required": ["content"],
+    }
+    body = {
+        **chat_body(),
+        "tools": [{"type": "function", "function": {"name": "write", "parameters": schema}}],
+        "tool_choice": "required",
+        "chat_template_kwargs": FORCED_NO_THINKING,
+        "stream": stream,
+    }
+    response = client.post("/v1/chat/completions", json=body)
+    if stream:
+        events = sse_events(response.text)
+        chunks = [json.loads(event) for event in events[:-1]]
+        [error] = [chunk["error"] for chunk in chunks if "error" in chunk]
+        assert not any("tool_calls" in event for event in events)
+    else:
+        assert response.status_code == 500, response.text
+        error = response.json()["error"]
+    assert error["code"] == "tool_choice_generation_error"
+
+
 def test_a_chat_seed_reaches_the_sampling_params(
     client: TestClient, scripted: type[ScriptedScheduler]
 ) -> None:

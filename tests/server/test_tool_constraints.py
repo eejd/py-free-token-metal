@@ -466,3 +466,37 @@ def test_a_cut_value_behind_leading_whitespace_fails_the_call(
 ) -> None:
     text = written(path="notes.md", tags=lead + '["a </parameter> b"]')
     assert read_call(tiny_model_dir, {"tags": {}}, text) is None
+
+
+# String schemas whose grammar lets </parameter> into the value.
+CONSTRAINED_STRINGS = [
+    {"type": "string", "maxLength": 200},
+    {"type": "string", "minLength": 1},
+    {"type": "string", "pattern": "^[\\s\\S]*$"},
+    {"anyOf": [{"type": "string", "maxLength": 200}, {"type": "null"}]},
+    {"type": ["string", "null"], "maxLength": 200},
+]
+
+
+@pytest.mark.parametrize("shape", CONSTRAINED_STRINGS)
+@pytest.mark.parametrize("value", ["Keep this </parameter> and this", "Ends with </parameter>"])
+def test_a_constrained_string_cut_at_a_quoted_closer_fails_the_call(
+    tiny_model_dir: Path, shape: dict[str, object], value: str
+) -> None:
+    text = written(path="notes.md", content=value)
+    forced = compile_forced(tiny_model_dir, "required", tools=typed_write({"content": shape}))
+    assert grammar_takes(forced, tiny_model_dir, text)
+    assert read_call(tiny_model_dir, {"content": shape}, text) is None
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["<parameter=x> and </tool_call>", "</function>\n</tool_call>\n<tool_call>"],
+)
+def test_a_constrained_string_keeps_other_quoted_markup(tiny_model_dir: Path, value: str) -> None:
+    shape = {"type": "string", "maxLength": 200}
+    text = written(path="notes.md", content=value)
+    assert read_call(tiny_model_dir, {"content": shape}, text) == {
+        "path": "notes.md",
+        "content": value,
+    }

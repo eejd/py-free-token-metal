@@ -53,8 +53,13 @@ with `code` `unsupported_tool_choice` or `invalid_tool_choice`. A forced reply i
 call is whole: a stop string before that is `incomplete_tool_choice` (400), a reply without the
 call is `tool_choice_generation_error` (500), and a reply `max_tokens` cuts before the call is
 complete finishes with `length` and no tool call. With the grammar, tool schemas over 64 KiB or
-512 properties are refused; property names holding `<`, `>` or a newline always are. On a stream these arrive as an error chunk. `/v1/responses` and
-`/v1/messages` do not force calls.
+512 properties are refused; property names holding `<`, `>` or a newline always are. On a stream
+these arrive as an error chunk. `/v1/responses` and `/v1/messages` do not force calls.
+
+A forced call whose value the call format cannot carry, such as one quoting `</parameter>`, is
+`tool_choice_generation_error`. One case is not detected: a string with `minLength`, `maxLength`
+or `pattern` whose value quotes `</parameter>` followed by a `<parameter=name>` opener is read as
+ending there, with the rest as the parameter `name`.
 
 ## ftm shell
 
