@@ -233,7 +233,10 @@ class TokenizeManager:
         elif policy is not None and has_inline_system(messages):
             mode = self.inline_system_mode(msg.tools, kwargs) if policy == "auto" else policy
             messages = normalize_inline_system(messages, mode)
-        return self.render_template(messages, msg.tools, kwargs, add_generation_prompt)
+        text = self.render_template(messages, msg.tools, kwargs, add_generation_prompt)
+        if add_generation_prompt and msg.forced_prefix:
+            return text + msg.forced_prefix
+        return text
 
     def inline_system_mode(
         self, tools: list[dict[str, JsonValue]] | None, kwargs: dict[str, JsonValue]

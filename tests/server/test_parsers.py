@@ -242,6 +242,24 @@ TOOL_CALL_CASES: list[tuple[str, list[str], str, list[tuple[str, dict[str, JsonV
         "",
         [("get_weather", {"city": "Paris"}), ("get_time", {"zone": "CET"})],
     ),
+    (
+        "qwen3_coder",
+        [
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\nPa",
+            "ris </function> hi\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>",
+        ],
+        "",
+        [("get_weather", {"city": "Paris </function> hi", "days": 3})],
+    ),
+    (
+        "qwen3_coder",
+        [
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n",
+            "Some prose.\n<function=get_time>\n<parameter=zone>\nCET\n</parameter>\n</function>\n</tool_call>",
+        ],
+        "",
+        [("get_weather", {"city": "Paris"}), ("get_time", {"zone": "CET"})],
+    ),
     ("qwen3_coder", ["No tools ", "needed."], "No tools needed.", []),
     (
         "qwen25",
@@ -370,3 +388,11 @@ def test_tool_call_parser_extracts_calls(
     one_shot = FunctionCallParser(TOOLS, name).parse_non_stream("".join(chunks))
     assert one_shot.normal_text.strip() == content
     assert [(call.name, json.loads(call.parameters)) for call in one_shot.calls] == calls
+
+
+def test_a_truncated_qwen3_coder_call_with_many_parameters_parses_at_once() -> None:
+    parameters = "".join(f"<parameter=p{i}>\nv\n</parameter>\n" for i in range(40))
+    parser = FunctionCallParser(TOOLS, "qwen3_coder")
+    result = parser.parse_non_stream(f"<tool_call>\n<function=get_weather>\n{parameters}")
+    assert [call.name for call in result.calls] == ["get_weather"]
+    assert len(json.loads(result.calls[0].parameters)) == 40

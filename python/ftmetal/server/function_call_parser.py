@@ -2017,7 +2017,18 @@ class Qwen3CoderDetector(InvokeParamStreamMixin, BaseFormatDetector):
 
         # Regex patterns
         self.tool_call_block_regex = re.compile(r"<tool_call>(.*?)</tool_call>", re.DOTALL)
-        self.function_regex = re.compile(r"<function=(.*?)</function>|<function=(.*)$", re.DOTALL)
+        # Non-stream: a block ends at the first </function> outside a closed <parameter>, so a
+        # parameter value may contain "</function>" while prose between calls stays outside.
+        # An unclosed parameter never spans past </tool_call> or the next <parameter=.
+        closed_parameter = r"<parameter=(?:(?!</parameter>|<parameter=|</tool_call>).)*</parameter>"
+        # The group is atomic: with plain backtracking a truncated call takes exponential time.
+        block = r"(?>" + closed_parameter + r"|(?!</function>).)*?"
+        self.function_regex = re.compile(
+            "<function=(" + block + ")</function>|<function=(.*)$", re.DOTALL
+        )
+        self.nonstream_parameter_regex = re.compile(
+            r"<parameter=(.*?)(?:</parameter>|(?=<parameter=)|$)", re.DOTALL
+        )
         self.parameter_regex = re.compile(
             r"<parameter=(.*?)(?:</parameter>|(?=<parameter=)|(?=</function>)|$)", re.DOTALL
         )
@@ -2054,7 +2065,7 @@ class Qwen3CoderDetector(InvokeParamStreamMixin, BaseFormatDetector):
         param_config = self._get_param_config(func_name, tools)
         param_dict = {}
 
-        for match in self.parameter_regex.findall(parameters_text):
+        for match in self.nonstream_parameter_regex.findall(parameters_text):
             try:
                 idx = match.index(">")
             except ValueError:
