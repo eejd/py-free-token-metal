@@ -8,6 +8,7 @@ import pytest
 
 from ftmetal.core import Batch, Req, SamplingParams
 from ftmetal.engine.sample import Sampler, apply_top_k, apply_top_p
+from ftmetal.scheduler.prefill import ChunkedReq
 
 
 def batch_of(params: list[SamplingParams]) -> Batch:
@@ -114,3 +115,66 @@ def test_penalties_count_the_tokens_sampled_so_far(
     assert (counts is None) == (presence == frequency == 0.0)
     if counts is not None:
         assert counts.tolist() == np.bincount(expected, minlength=6).tolist()
+
+
+def seeded_draws(params: list[SamplingParams], use_kernel: bool, steps: int) -> list[list[int]]:
+    """Each row's tokens over the steps of one batch whose logits are flat over 16 tokens."""
+    sampler = Sampler(vocab_size=16, use_kernel=use_kernel)
+    batch = batch_of(params)
+    logits = mx.zeros((len(params), 16))
+    columns = [sampler.sample(logits, sampler.prepare(batch)).tolist() for _ in range(steps)]
+    return [list(row) for row in zip(*columns, strict=True)]
+
+
+@pytest.mark.parametrize("use_kernel", [True, False])
+def test_a_seed_repeats_its_draws_in_any_batch(use_kernel: bool) -> None:
+    seeded = SamplingParams(temperature=1.0, seed=7)
+    [alone] = seeded_draws([seeded], use_kernel, 12)
+    mx.random.uniform(shape=(64,))
+    mixed = seeded_draws(
+        [
+            SamplingParams(temperature=1.0),
+            SamplingParams(),
+            seeded,
+            SamplingParams(temperature=0.9, seed=9),
+        ],
+        use_kernel,
+        12,
+    )
+    assert mixed[2] == alone
+    assert mixed[1] == [0] * 12
+    assert mixed[3] != alone and len(set(alone)) > 1
+
+
+@pytest.mark.parametrize("use_kernel", [True, False])
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [(0, 1), (-(2**63), 2**63 - 1), (1, 1 + 2**32), (-1, 2**32 - 1)],
+)
+def test_different_seeds_draw_differently(use_kernel: bool, first: int, second: int) -> None:
+    draws = [
+        seeded_draws([SamplingParams(temperature=1.0, seed=seed)], use_kernel, 16)
+        for seed in (first, second, first)
+    ]
+    assert draws[0] != draws[1]
+    assert draws[0] == draws[2]
+
+
+@pytest.mark.parametrize("use_kernel", [True, False])
+def test_seeded_rows_leave_the_global_sequence_alone(use_kernel: bool) -> None:
+    mx.random.seed(3)
+    expected = mx.random.uniform(shape=(4,)).tolist()
+    mx.random.seed(3)
+    seeded_draws([SamplingParams(temperature=1.0, seed=1)], use_kernel, 4)
+    assert mx.random.uniform(shape=(4,)).tolist() == expected
+
+
+def test_only_sampled_temperature_rows_advance_their_key() -> None:
+    params = SamplingParams(temperature=1.0, seed=4)
+    greedy = Req(np.array([1, 2, 3], dtype=np.int32), 0, 0, 8, 0, SamplingParams(seed=4))
+    chunk = ChunkedReq(np.array([1, 2, 3], dtype=np.int32), 1, 0, 8, 1, params)
+    sampled = Req(np.array([1, 2, 3], dtype=np.int32), 2, 0, 8, 2, params)
+    args = Sampler(vocab_size=8).prepare(Batch(reqs=[greedy, chunk, sampled], phase="prefill"))
+    assert [row for row, _ in args.seeded_rows] == [2]
+    assert greedy.sampling_key is None and chunk.sampling_key is None
+    assert sampled.sampling_key is not None

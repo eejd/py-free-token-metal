@@ -44,6 +44,9 @@ class SamplingParams:
     # The ReqStats snapshot rides every reply, not only the terminal one; the API layer has
     # already ANDed the request's timings_per_token with --enable-timings-report.
     timings_per_token: bool = False
+    # The request's signed int64 seed: its temperature draws come from the Req's own key
+    # sequence instead of MLX's global one. None: unseeded.
+    seed: int | None = None
 
     @property
     def is_greedy(self) -> bool:
@@ -126,6 +129,9 @@ class Req:
     # int32 [vocab] counts of the sampled tokens, made by the sampler on the request's first
     # penalized step; None while it has no presence or frequency penalty.
     output_token_counts: mx.array | None = None
+    # The seeded request's next sampler key, made at its first sampled step and split once
+    # per step dispatched; None while the request has no seed or samples greedily.
+    sampling_key: mx.array | None = None
 
     def __post_init__(self) -> None:
         self.input_ids = np.asarray(self.input_ids, dtype=np.int32)

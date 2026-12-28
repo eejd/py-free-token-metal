@@ -102,6 +102,8 @@ class ChatCompletionRequest(BaseModel):
     logit_bias: dict[str, float] | None = None
     logprobs: bool | None = None
     top_logprobs: int | None = None
+    # A signed int64 that makes this request's sampled draws repeatable.
+    seed: int | None = Field(default=None, strict=True, ge=-(2**63), le=2**63 - 1)
     response_format: dict[str, Any] | None = None
 
     @model_validator(mode="after")

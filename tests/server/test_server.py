@@ -745,6 +745,9 @@ REFUSED_CASES: list[tuple[str, dict[str, JsonValue], int, str]] = [
     ("/v1/completions", {"model": "tiny", "prompt": "hi", "n": 2}, 400, '"param":"n"'),
     ("/v1/completions", {"model": "tiny", "prompt": []}, 400, "prompt must not be empty"),
     ("/v1/chat/completions", {**chat_body(), "presence_penalty": 2.5}, 422, "presence_penalty"),
+    ("/v1/chat/completions", {**chat_body(), "seed": 2**63}, 422, "seed"),
+    ("/v1/chat/completions", {**chat_body(), "seed": -(2**63) - 1}, 422, "seed"),
+    ("/v1/chat/completions", {**chat_body(), "seed": 1.5}, 422, "seed"),
     (
         "/v1/completions",
         {"model": "tiny", "prompt": "hi", "frequency_penalty": -3},
@@ -773,6 +776,14 @@ def test_requests_that_ask_for_no_logprobs_are_served(
     response = client.post("/v1/chat/completions", json={**chat_body(), **extra})
     assert response.status_code == 200, response.text
 
+
+def test_a_chat_seed_reaches_the_sampling_params(
+    client: TestClient, scripted: type[ScriptedScheduler]
+) -> None:
+    response = client.post("/v1/chat/completions", json={**chat_body(), "seed": -5})
+    assert response.status_code == 200, response.text
+    _, params = scripted.instances[0].admitted[uid_of(response.json())]
+    assert params.seed == -5
 
 
 # (headers, route, status): a server started with --api-key secret
