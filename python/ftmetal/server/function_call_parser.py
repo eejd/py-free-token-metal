@@ -2017,11 +2017,13 @@ class Qwen3CoderDetector(InvokeParamStreamMixin, BaseFormatDetector):
 
         # Regex patterns
         self.tool_call_block_regex = re.compile(r"<tool_call>(.*?)</tool_call>", re.DOTALL)
-        # Non-stream: a block ends at the </function> that the tool-call closer or the next
-        # block follows, so a parameter value may contain "</function>".
+        # Non-stream: a block ends at the first </function> outside a closed <parameter>, so a
+        # parameter value may contain "</function>" while prose between calls stays outside.
+        # An unclosed parameter never spans past </tool_call> or the next <parameter=.
+        closed_parameter = r"<parameter=(?:(?!</parameter>|<parameter=|</tool_call>).)*</parameter>"
+        block = r"(?:" + closed_parameter + r"|(?!</function>).)*?"
         self.function_regex = re.compile(
-            r"<function=(.*?)</function>(?=\s*(?:</tool_call>|<function=|$))|<function=(.*)$",
-            re.DOTALL,
+            "<function=(" + block + ")</function>|<function=(.*)$", re.DOTALL
         )
         self.nonstream_parameter_regex = re.compile(
             r"<parameter=(.*?)(?:</parameter>|(?=<parameter=)|$)", re.DOTALL

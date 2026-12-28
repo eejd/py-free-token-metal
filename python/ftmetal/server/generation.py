@@ -455,6 +455,10 @@ def _make_reasoning_parser(spec: GenSpec, state: Any) -> ReasoningParser | None:
     """Build a reasoning parser for this generation, or None if the server has no
     reasoning parser configured. ``force_reasoning`` matches the encode-side
     thinking mode so chat-mode content is never mislabeled as reasoning."""
+    if spec.forced_prefix:
+        # The prompt already opened a tool call, so the continuation is arguments: a literal
+        # <think> inside one must not switch the reasoning parser on.
+        return None
     parser_name = getattr(state.config, "reasoning_parser", None)
     if parser_name == "qwen3":
         # The qwen3 chat template opens an implicit <think> (thinking on) unless
@@ -782,16 +786,19 @@ async def _generate_events_impl(
                     )
         return out
 
-    if tool_parser is not None and spec.forced_prefix:
-        # The prompt already opened the call, so its header goes through the parser first.
-        for ev in _route_tool_text(spec.forced_prefix):
-            yield ev
+    # The forced opener is routed only once the engine acks its first step, so no tool event
+    # precedes an engine error and TTFT is measured on real output.
+    forced_pending = spec.forced_prefix if tool_parser is not None else None
     engine_finish_reason: str | None = None
     engine_matched_stop: str | None = None
     timings: dict[str, Any] | None = None
     async for ack in state.wait_for_ack(uid):
         if getattr(ack, "error", None):
             raise GenerationError(ack.error, getattr(ack, "error_code", None))
+        if forced_pending:
+            for ev in _route_tool_text(forced_pending):
+                yield ev
+            forced_pending = None
         usage.prompt_tokens += ack.prompt_tokens_delta
         usage.completion_tokens += ack.completion_tokens_delta
         usage.cached_tokens += ack.cached_tokens

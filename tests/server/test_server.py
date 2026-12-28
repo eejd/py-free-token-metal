@@ -336,6 +336,90 @@ def test_unforced_request_takes_no_prefix(client: TestClient, scripted: type[Scr
     assert not prompt.endswith("<function=get_time>\n")
 
 
+FORCED_WEATHER: dict[str, JsonValue] = {"type": "function", "function": {"name": "get_weather"}}
+FORCED_NO_THINKING: dict[str, JsonValue] = {"enable_thinking": False}
+
+
+def test_forced_arguments_with_a_think_tag_are_arguments_not_reasoning(
+    tiny_model_dir: Path, scripted: type[ScriptedScheduler], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        scripted,
+        "script",
+        "<parameter=city>\n<think>Paris</think>\n</parameter>\n</function>\n</tool_call>",
+    )
+    args = tiny_server_args(tiny_model_dir, "qwen3_coder", "qwen3")
+    body = {
+        **chat_body(),
+        "tools": TOOLS,
+        "tool_choice": FORCED_WEATHER,
+        "chat_template_kwargs": FORCED_NO_THINKING,
+    }
+    with TestClient(create_app(args)) as client:
+        completion = client.post("/v1/chat/completions", json=body).json()
+        events = sse_events(client.post("/v1/chat/completions", json={**body, "stream": True}).text)
+    expected = [("get_weather", {"city": "<think>Paris</think>"})]
+    message = completion["choices"][0]["message"]
+    assert message.get("reasoning_content", "") == ""
+    assert tool_calls_of(message["tool_calls"]) == expected
+    assert streamed_chat(events) == ("", "", expected, "tool_calls")
+
+
+def test_a_forced_call_emits_no_tool_event_before_an_engine_error(
+    client: TestClient, scripted: type[ScriptedScheduler], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(scripted, "fails", True)
+    body = {
+        **chat_body(),
+        "tools": TOOLS,
+        "tool_choice": FORCED_WEATHER,
+        "chat_template_kwargs": FORCED_NO_THINKING,
+        "stream": True,
+    }
+    events = sse_events(client.post("/v1/chat/completions", json=body).text)
+    assert not any("tool_calls" in event for event in events)
+
+
+def test_a_named_choice_parses_only_the_named_tool(
+    tiny_model_dir: Path, scripted: type[ScriptedScheduler], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("ftmetal.server.function_call_parser.FORWARD_UNKNOWN_TOOLS", False)
+    monkeypatch.setattr(
+        scripted,
+        "script",
+        "<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>\n" + QWEN3_CODER_CET,
+    )
+    args = tiny_server_args(tiny_model_dir, "qwen3_coder")
+    body = {
+        **chat_body(),
+        "tools": TOOLS,
+        "tool_choice": FORCED_WEATHER,
+        "chat_template_kwargs": FORCED_NO_THINKING,
+    }
+    with TestClient(create_app(args)) as client:
+        completion = client.post("/v1/chat/completions", json=body).json()
+    message = completion["choices"][0]["message"]
+    assert tool_calls_of(message["tool_calls"]) == [("get_weather", {"city": "Paris"})]
+
+
+@pytest.mark.parametrize("name", ["get<time>", "get\ntime", " get_time", ""])
+def test_a_forced_tool_name_the_prefix_cannot_carry_is_refused(
+    tiny_model_dir: Path, scripted: type[ScriptedScheduler], name: str
+) -> None:
+    tools = [{"type": "function", "function": {"name": name, "parameters": {"type": "object"}}}]
+    body = {
+        **chat_body(),
+        "tools": tools,
+        "tool_choice": {"type": "function", "function": {"name": name}},
+        "chat_template_kwargs": FORCED_NO_THINKING,
+    }
+    with TestClient(create_app(tiny_server_args(tiny_model_dir, "qwen3_coder"))) as client:
+        rejected = client.post("/v1/chat/completions", json=body)
+    assert rejected.status_code == 400
+    assert "cannot be forced" in rejected.json()["error"]["message"]
+    assert all(not instance.prompt_admissions for instance in scripted.instances)
+
+
 def test_chat_completion_counts_usage(client: TestClient, tiny_model_dir: Path) -> None:
     response = client.post("/v1/chat/completions", json=chat_body())
     assert response.status_code == 200

@@ -251,6 +251,15 @@ TOOL_CALL_CASES: list[tuple[str, list[str], str, list[tuple[str, dict[str, JsonV
         "",
         [("get_weather", {"city": "Paris </function> hi", "days": 3})],
     ),
+    (
+        "qwen3_coder",
+        [
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n",
+            "Some prose.\n<function=get_time>\n<parameter=zone>\nCET\n</parameter>\n</function>\n</tool_call>",
+        ],
+        "",
+        [("get_weather", {"city": "Paris"}), ("get_time", {"zone": "CET"})],
+    ),
     ("qwen3_coder", ["No tools ", "needed."], "No tools needed.", []),
     (
         "qwen25",

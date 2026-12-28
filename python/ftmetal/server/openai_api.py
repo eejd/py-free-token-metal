@@ -98,12 +98,10 @@ def chat_request_to_genspec(
         ),
         chat_template_kwargs=ctk,
         template_tools=_tools_for_template(req),
-        parser_tools=(_all_tool_dicts(req.tools) if _should_parse_tools(req) else None),
+        # A named tool_choice narrows the parser to that tool; other calls are forwarded only
+        # when FTMETAL_FORWARD_UNKNOWN_TOOLS is on (it is by default).
+        parser_tools=_tools_for_template(req),
     )
-
-
-def _all_tool_dicts(tools) -> list[dict[str, Any]]:
-    return [t.model_dump(exclude_none=True) for t in (tools or [])]
 
 
 def _maintenance_gate(state: Any) -> JSONResponse | None:
@@ -745,6 +743,13 @@ def _forced_tool_prefix(
     else:
         raise ValueError(
             "tool_choice 'required' needs exactly one tool; name the tool in tool_choice"
+        )
+    if not name or name != name.strip() or any(c in name for c in "<>\n"):
+        # The name is written into the prompt between <function= and >, so it must not
+        # carry a tag delimiter, a newline, or padding the parser would strip.
+        raise ValueError(
+            f"tool name {name!r} cannot be forced: it must be non-empty, with no '<', '>', "
+            "newline or surrounding whitespace"
         )
     if tool_call_parser not in _FORCEABLE_TOOL_PARSERS:
         raise ValueError(
