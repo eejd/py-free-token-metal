@@ -2021,7 +2021,8 @@ class Qwen3CoderDetector(InvokeParamStreamMixin, BaseFormatDetector):
         # parameter value may contain "</function>" while prose between calls stays outside.
         # An unclosed parameter never spans past </tool_call> or the next <parameter=.
         closed_parameter = r"<parameter=(?:(?!</parameter>|<parameter=|</tool_call>).)*</parameter>"
-        block = r"(?:" + closed_parameter + r"|(?!</function>).)*?"
+        # The group is atomic: with plain backtracking a truncated call takes exponential time.
+        block = r"(?>" + closed_parameter + r"|(?!</function>).)*?"
         self.function_regex = re.compile(
             "<function=(" + block + ")</function>|<function=(.*)$", re.DOTALL
         )
