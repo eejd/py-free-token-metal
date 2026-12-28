@@ -22,6 +22,7 @@ from typing import Any
 
 from ftmetal.core import SamplingParams
 from ftmetal.inline_system import InlineSystemError
+from ftmetal.message.frontend import ScoredToken
 from ftmetal.message.tokenizer import TokenizeMsg
 from ftmetal.mm.media import collect_image_refs, fetch_image_bytes, image_reject_reason
 from ftmetal.tokenizer import resolve_thinking_mode
@@ -97,6 +98,8 @@ class ReasoningDelta:
 @dataclass
 class ContentDelta:
     text: str
+    # The scored tokens wholly inside the content sent so far and not reported before.
+    logprobs: list[ScoredToken] = field(default_factory=list)
 
 
 @dataclass
@@ -167,6 +170,8 @@ class GenResult:
     matched_stop: str | None = None
     cached_tokens: int = 0
     timings: dict[str, Any] | None = None
+    # The content's scored tokens; None when the request asks for no logprobs.
+    logprobs: list[ScoredToken] | None = None
 
 
 def timings_block(state: Any, timings: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -259,6 +264,7 @@ def resolve_sampling(
     frequency_penalty: float = 0.0,
     timings_per_token: bool = False,
     seed: int | None = None,
+    logprob_top_n: int | None = None,
 ) -> SamplingParams:
     """Map a protocol's sampling fields onto the engine's neutral SamplingParams,
     filling unspecified fields from the checkpoint's recommended defaults."""
@@ -284,6 +290,7 @@ def resolve_sampling(
         frequency_penalty=frequency_penalty,
         timings_per_token=timings_per_token,
         seed=seed,
+        logprob_top_n=logprob_top_n,
     )
 
 
@@ -627,6 +634,40 @@ def _reply_error(ack: Any) -> GenerationError:
     return GenerationError(ack.error, code)
 
 
+class AnswerScores:
+    """Matches a reply's scored tokens to its content, which the reasoning parser cuts out of
+    the output text: only a token whose bytes all lie in the content is reported."""
+
+    def __init__(self) -> None:
+        self.text = ""
+        self.tokens: list[ScoredToken] = []
+        # The content's span in the output text, in characters; None before any content.
+        self.start: int | None = None
+        self.end = 0
+
+    def add(self, ack: Any) -> None:
+        self.text += ack.incremental_output
+        self.tokens += ack.scored_tokens
+
+    def take(self, content: str) -> list[ScoredToken]:
+        """The tokens newly inside the content, after content, its next piece."""
+        if not content:
+            return []
+        if self.start is None:
+            position = self.text.rfind(content)
+            assert position >= 0, "content is not a slice of the output"
+            self.start = position
+        else:
+            position = self.text.find(content, self.end)
+            assert position >= 0, "content is not a slice of the output"
+        self.end = position + len(content)
+        first = len(self.text[: self.start].encode())
+        last = len(self.text[: self.end].encode())
+        inside = [t for t in self.tokens if t.start >= first and t.end <= last]
+        self.tokens = [t for t in self.tokens if t.end > last]
+        return inside
+
+
 def _valid_json(text: str) -> bool:
     if not text:
         return False
@@ -873,11 +914,20 @@ async def _generate_events_impl(
     engine_matched_stop: str | None = None
     timings: dict[str, Any] | None = None
     tool_completed = False
+    # Set for a request with logprobs, which never has tools: its content is emitted here.
+    scores = None if spec.sampling_params.logprob_top_n is None else AnswerScores()
+
+    def content(text: str) -> ContentDelta:
+        text = strip_special_tokens(text, specials)
+        return ContentDelta(text, [] if scores is None else scores.take(text))
+
     async for ack in state.wait_for_ack(uid):
         if getattr(ack, "error", None):
             raise _reply_error(ack)
         if ack.completion_tokens_delta:
             tool_completed = ack.tool_completed
+        if scores is not None:
+            scores.add(ack)
         usage.prompt_tokens += ack.prompt_tokens_delta
         usage.completion_tokens += ack.completion_tokens_delta
         usage.cached_tokens += ack.cached_tokens
@@ -898,7 +948,7 @@ async def _generate_events_impl(
             elif parse_tools:
                 pending += content_delta
             else:
-                yield ContentDelta(strip_special_tokens(content_delta, specials))
+                yield content(content_delta)
         if ack.finished:
             engine_finish_reason = getattr(ack, "finish_reason", None)
             engine_matched_stop = getattr(ack, "matched_stop", None)
@@ -919,7 +969,7 @@ async def _generate_events_impl(
             elif parse_tools:
                 pending += flush_content
             else:
-                yield ContentDelta(strip_special_tokens(flush_content, specials))
+                yield content(flush_content)
 
     # Engine reason ("stop"/"length"); a tool call overrides it, but a truncation (length) wins.
     finish_reason = engine_finish_reason or "stop"
@@ -993,11 +1043,14 @@ async def _generate_full_impl(uid: int, spec: GenSpec, state: Any) -> GenResult:
     engine_finish_reason: str | None = None
     engine_matched_stop: str | None = None
     tool_completed = False
+    scores = None if spec.sampling_params.logprob_top_n is None else AnswerScores()
     async for ack in state.wait_for_ack(uid):
         if getattr(ack, "error", None):
             raise _reply_error(ack)
         if ack.completion_tokens_delta:
             tool_completed = ack.tool_completed
+        if scores is not None:
+            scores.add(ack)
         prompt_tokens += ack.prompt_tokens_delta
         completion_tokens += ack.completion_tokens_delta
         cached_tokens += ack.cached_tokens
@@ -1023,9 +1076,11 @@ async def _generate_full_impl(uid: int, spec: GenSpec, state: Any) -> GenResult:
             finish_reason = "tool_calls"
 
     specials = _leaked_special_tokens(state)
+    content_text = strip_special_tokens(content_text, specials)
     return GenResult(
         reasoning=strip_special_tokens(reasoning_text, specials).strip(),
-        content=strip_special_tokens(content_text, specials),
+        content=content_text,
+        logprobs=None if scores is None else scores.take(content_text),
         tool_calls=tool_calls,
         finish_reason=finish_reason,
         prompt_tokens=prompt_tokens,

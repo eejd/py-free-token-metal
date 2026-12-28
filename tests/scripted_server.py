@@ -22,7 +22,7 @@ from fastapi import FastAPI
 from pydantic import JsonValue
 from tokenizers import Tokenizer
 
-from ftmetal.core import SamplingParams, ToolRow
+from ftmetal.core import SamplingParams, TokenScore, ToolRow
 from ftmetal.engine.config import EngineConfig
 from ftmetal.message.tokenizer import FlushCacheResultMsg, PromptAdmittedMsg
 from ftmetal.mm.item import MMItem
@@ -156,8 +156,19 @@ class ScriptedScheduler(Scheduler):
                 # A script the grammar forbids leaves the matcher where it was.
                 tool_row.accept(token)
                 tool_completed = tool_row.completed
+            score = None
+            if params.logprob_top_n is not None:
+                score = TokenScore(logprob=-0.5, top=[(token, -0.5)][: params.logprob_top_n])
             self.results.append(
-                TokenEvent(uid, token, not tokens, finish_reason, timings, tool_completed)
+                TokenEvent(
+                    uid,
+                    token,
+                    not tokens,
+                    finish_reason,
+                    timings,
+                    tool_completed,
+                    score=score,
+                )
             )
         return None
 

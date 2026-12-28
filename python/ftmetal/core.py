@@ -64,6 +64,16 @@ class ToolGrammar(Protocol):
     def new_row(self) -> ToolRow: ...
 
 
+@dataclass(kw_only=True)
+class TokenScore:
+    """A sampled token's log probability under the model's own distribution, before
+    penalties, grammar and sampling filters, and the request's most likely alternatives."""
+
+    logprob: float
+    # (token id, log probability), most likely first.
+    top: list[tuple[int, float]]
+
+
 @dataclass
 class SamplingParams:
     temperature: float = 0.0
@@ -82,6 +92,8 @@ class SamplingParams:
     seed: int | None = None
     # Constrains the sampled tokens to the request's forced tool call; None: unconstrained.
     tool_grammar: ToolGrammar | None = None
+    # Alternatives to score with each sampled token (0: the token alone); None: no scores.
+    logprob_top_n: int | None = None
 
     @property
     def is_greedy(self) -> bool:
@@ -301,6 +313,7 @@ __all__ = [
     "SamplingParams",
     "TOOL_ERROR_CODE",
     "ToolGrammar",
+    "TokenScore",
     "ToolRow",
     "host_floats",
     "host_ints",

@@ -23,7 +23,9 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from ftmetal.core import SamplingParams
 from ftmetal.effort import EFFORT_SCALE, KNOWN_REASONING_EFFORTS
+from ftmetal.message.frontend import ScoredToken
 from ftmetal.message.tokenizer import TokenizeMsg
+from ftmetal.tokenizer import is_byte_level
 
 from .api_models import (
     ChatCompletionRequest,
@@ -100,6 +102,7 @@ def chat_request_to_genspec(
             frequency_penalty=req.frequency_penalty,
             timings_per_token=timings_per_token,
             seed=req.seed,
+            logprob_top_n=(req.top_logprobs or 0) if req.logprobs else None,
         ),
         chat_template_kwargs=ctk,
         template_tools=_tools_for_template(req),
@@ -185,8 +188,8 @@ async def handle_chat_completion(
         )
     if req.logit_bias is not None:
         return create_error_response("logit_bias is not supported")
-    if req.logprobs or req.top_logprobs:
-        return create_error_response("logprobs is not supported", param="logprobs")
+    if req.top_logprobs and not req.logprobs:
+        return create_error_response("top_logprobs needs logprobs: true", param="top_logprobs")
     if _response_format_unsupported(req.response_format):
         return create_error_response(
             "response_format json_object/json_schema is not supported (no constrained decoding)",
@@ -236,6 +239,17 @@ async def handle_chat_completion(
         return create_error_response(str(exc))
 
     spec.forced_call = forced
+    if req.logprobs:
+        reason = await _unscorable(spec, state)
+        if reason is not None:
+            logger.warning(
+                "refused logprobs on /v1/chat/completions: param=logprobs "
+                "code=unsupported_logprobs: %s",
+                reason,
+            )
+            return create_error_response(
+                f"logprobs is not supported {reason}", param="logprobs", code="unsupported_logprobs"
+            )
     if req.stream or forced is not None:
         # Non-stream requests already surface render failures as a clean 400 through
         # GenerationError; a stream, and a forced call's grammar, need the pre-check.
@@ -275,18 +289,20 @@ async def handle_chat_completion(
     if result.tool_calls:
         message["tool_calls"] = _tool_calls_to_openai(result.tool_calls)
 
+    choice: dict[str, Any] = {
+        "index": 0,
+        "message": message,
+        "finish_reason": result.finish_reason,
+    }
+    if result.logprobs is not None:
+        choice["logprobs"] = _logprobs_block(result.logprobs)
+
     response: dict[str, Any] = {
         "id": f"chatcmpl-{uid}",
         "object": "chat.completion",
         "created": int(time.time()),
         "model": req.model,
-        "choices": [
-            {
-                "index": 0,
-                "message": message,
-                "finish_reason": result.finish_reason,
-            }
-        ],
+        "choices": [choice],
         "usage": _usage(
             result.prompt_tokens,
             result.completion_tokens,
@@ -357,13 +373,14 @@ async def stream_chat_completion_chunks(
                 )
             )
         elif isinstance(ev, ContentDelta):
-            yield emit(
-                _chat_chunk(
-                    req,
-                    uid,
-                    [{"delta": {"content": ev.text}, "index": 0, "finish_reason": None}],
-                )
-            )
+            choice: dict[str, Any] = {
+                "delta": {"content": ev.text},
+                "index": 0,
+                "finish_reason": None,
+            }
+            if req.logprobs:
+                choice["logprobs"] = _logprobs_block(ev.logprobs)
+            yield emit(_chat_chunk(req, uid, [choice]))
         elif isinstance(ev, ToolCallStart):
             open_tool = {
                 "index": tool_calls_sent,
@@ -734,6 +751,41 @@ def _tools_for_template(req: ChatCompletionRequest) -> list[dict[str, Any]] | No
 
 def _should_parse_tools(req: ChatCompletionRequest) -> bool:
     return bool(req.tools) and req.tool_choice != "none"
+
+
+# The reasoning parsers whose content is a verbatim slice of the output, so each content
+# token keeps its score.
+_SCORABLE_REASONING_PARSERS = frozenset({None, "", "qwen3", "glm"})
+
+
+async def _unscorable(spec: GenSpec, state: Any) -> str | None:
+    """Why the request's content tokens cannot be scored, or None when they can."""
+    if spec.parse_tools:
+        return "with tools"
+    if getattr(state.config, "reasoning_parser", None) not in _SCORABLE_REASONING_PARSERS:
+        return "with this model's reasoning parser"
+    manager = await asyncio.to_thread(state.frontend_tokenizer)
+    if not is_byte_level(manager.tokenizer):
+        return "with this model's tokenizer"
+    return None
+
+
+def _logprobs_block(tokens: list[ScoredToken]) -> dict[str, Any]:
+    def entry(token: bytes, logprob: float) -> dict[str, Any]:
+        # A token can hold part of a character: its bytes stay exact.
+        return {
+            "token": token.decode("utf-8", errors="replace"),
+            "logprob": logprob,
+            "bytes": list(token),
+        }
+
+    return {
+        "content": [
+            entry(t.token, t.logprob) | {"top_logprobs": [entry(*other) for other in t.top]}
+            for t in tokens
+        ],
+        "refusal": None,
+    }
 
 
 def _tool_choice_refusal(exc: ToolChoiceRefusal, state: Any) -> JSONResponse:

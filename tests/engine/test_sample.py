@@ -178,3 +178,26 @@ def test_only_sampled_temperature_rows_advance_their_key() -> None:
     assert [row for row, _ in args.seeded_rows] == [2]
     assert greedy.sampling_key is None and chunk.sampling_key is None
     assert sampled.sampling_key is not None
+
+
+@pytest.mark.parametrize("top_n", [0, 5])
+def test_scores_are_the_models_log_softmax_of_the_opted_in_rows(top_n: int) -> None:
+    sampler = Sampler(vocab_size=8)
+    scored = SamplingParams(logprob_top_n=top_n, presence_penalty=2.0)
+    batch = batch_of([SamplingParams(), scored])
+    logits = mx.random.normal((2, 8), key=mx.random.key(1)).astype(mx.float16)
+    expected = logits[1].astype(mx.float32)
+    expected = expected - mx.logsumexp(expected)
+    args = sampler.prepare(batch)
+    logprobs = sampler.log_distribution(logits, args)
+    assert logprobs is not None
+    tokens = sampler.sample(logits, args)
+    [(row, score)] = sampler.row_scores(logprobs, args, tokens).by_row().items()
+    assert row == 1
+    assert score.logprob == pytest.approx(expected[tokens[1]].item())
+    ranked = mx.argsort(-expected).tolist()[:top_n]
+    assert [token for token, _ in score.top] == ranked
+    assert [value for _, value in score.top] == pytest.approx(
+        [expected[token].item() for token in ranked]
+    )
+    assert sampler.log_distribution(logits, sampler.prepare(batch_of([SamplingParams()]))) is None

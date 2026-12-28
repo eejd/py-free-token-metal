@@ -101,7 +101,7 @@ class ChatCompletionRequest(BaseModel):
     function_call: Any | None = None
     logit_bias: dict[str, float] | None = None
     logprobs: bool | None = None
-    top_logprobs: int | None = None
+    top_logprobs: int | None = Field(default=None, ge=0, le=20)
     # A signed int64 that makes this request's sampled draws repeatable.
     seed: int | None = Field(default=None, strict=True, ge=-(2**63), le=2**63 - 1)
     response_format: dict[str, Any] | None = None

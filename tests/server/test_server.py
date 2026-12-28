@@ -833,12 +833,13 @@ REFUSED_CASES: list[tuple[str, dict[str, JsonValue], int, str]] = [
         "use tools/tool_choice",
     ),
     ("/v1/chat/completions", {**chat_body(), "logit_bias": {"1": 1.0}}, 400, "logit_bias is not"),
-    ("/v1/chat/completions", {**chat_body(), "logprobs": True}, 400, "logprobs is not"),
+    ("/v1/chat/completions", {**chat_body(), "top_logprobs": 3}, 400, "needs logprobs"),
+    ("/v1/chat/completions", {**chat_body(), "logprobs": True, "top_logprobs": 21}, 422, "top_log"),
     (
         "/v1/chat/completions",
-        {**chat_body(), "logprobs": True, "top_logprobs": 3},
+        {**chat_body(), "logprobs": True, "tools": TOOLS},
         400,
-        "logprobs is not",
+        "unsupported_logprobs",
     ),
     (
         "/v1/chat/completions",
@@ -894,6 +895,52 @@ def test_requests_that_ask_for_no_logprobs_are_served(
 ) -> None:
     response = client.post("/v1/chat/completions", json={**chat_body(), **extra})
     assert response.status_code == 200, response.text
+
+
+def scored_text(entries: list[dict[str, JsonValue]]) -> str:
+    """The text the scored entries' bytes spell."""
+    return bytes(byte for entry in entries for byte in entry["bytes"]).decode()
+
+
+@pytest.mark.parametrize(
+    ("script", "fields", "answer"),
+    [
+        ("Hmm.</think>\n\nCafé 42", {}, "Café 42"),
+        ("Café 42", {"chat_template_kwargs": {"enable_thinking": False}}, "Café 42"),
+        # The stop string and what follows it are neither sent nor scored.
+        ("Hmm.</think>\n\nfour, five", {"stop": ", five"}, "four"),
+        ("Hmm.", {}, ""),
+    ],
+)
+@pytest.mark.parametrize("top", [None, 0, 1])
+def test_logprobs_score_the_answer_tokens_alone(
+    client: TestClient,
+    scripted: type[ScriptedScheduler],
+    monkeypatch: pytest.MonkeyPatch,
+    script: str,
+    fields: dict[str, JsonValue],
+    answer: str,
+    top: int | None,
+) -> None:
+    monkeypatch.setattr(scripted, "script", script)
+    body = {**chat_body(), **fields, "logprobs": True, "top_logprobs": top}
+    [choice] = client.post("/v1/chat/completions", json=body).json()["choices"]
+    events = sse_events(client.post("/v1/chat/completions", json={**body, "stream": True}).text)
+    assert choice["message"]["content"] == answer
+    entries = choice["logprobs"]["content"]
+    assert scored_text(entries) == answer
+    assert all(entry["logprob"] == -0.5 for entry in entries)
+    assert all(len(entry["top_logprobs"]) == (top or 0) for entry in entries)
+    streamed: list[dict[str, JsonValue]] = []
+    for event in events[:-1]:
+        for chunk_choice in json.loads(event)["choices"]:
+            if "logprobs" in chunk_choice:
+                streamed += chunk_choice["logprobs"]["content"]
+    # The stream keeps the newlines after </think> that the whole reply drops.
+    content = streamed_chat(events)[1]
+    assert content.lstrip("\n") == answer
+    assert scored_text(streamed) == content
+    assert streamed[len(streamed) - len(entries) :] == entries
 
 
 def test_a_chat_seed_reaches_the_sampling_params(

@@ -7,7 +7,7 @@ event loop (no ZMQ encoder/decoder); no GPU-memory figure or cache-rebuild reply
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from ftmetal.message.tokenizer import FinishReason, FlushStatus
 
@@ -20,6 +20,18 @@ class BaseFrontendMsg:
 @dataclass(kw_only=True)
 class BatchFrontendMsg(BaseFrontendMsg):
     data: list[BaseFrontendMsg]
+
+
+@dataclass(kw_only=True)
+class ScoredToken:
+    """A sampled token's bytes and log probabilities, with the span of its bytes in the
+    request's output text."""
+
+    start: int
+    end: int
+    token: bytes
+    logprob: float
+    top: list[tuple[bytes, float]]
 
 
 @dataclass(kw_only=True)
@@ -48,6 +60,8 @@ class UserReply(BaseFrontendMsg):
     # DetokenizeMsg.timings and tool_completed passed through.
     timings: dict[str, float | int] | None = None
     tool_completed: bool = False
+    # The scored tokens that incremental_output completes; empty without logprobs.
+    scored_tokens: list[ScoredToken] = field(default_factory=list)
 
 
 @dataclass(kw_only=True)

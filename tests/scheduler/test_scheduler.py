@@ -309,3 +309,24 @@ def test_a_seed_repeats_through_the_scheduler_whatever_runs_beside_it(tmp_path: 
     )
     assert mixed[3] == alone
     assert len(set(alone)) > 1
+
+
+def test_scored_rows_report_logprobs_beside_unscored_ones(tmp_path: Path) -> None:
+    model = build_reference(seed=16)
+    save_checkpoint(model, tmp_path, quantization=None)
+    prompt = np.arange(1, 10, dtype=np.int32)
+    scheduler = make_scheduler(tmp_path, max_running_req=2, num_pages=64)
+    for uid, top_n in enumerate((None, 3)):
+        params = SamplingParams(max_tokens=6, ignore_eos=True, logprob_top_n=top_n)
+        scheduler.add_request(uid, prompt, params)
+    events = scheduler.run_until_idle()
+    assert_all_freed(scheduler)
+    greedy = reference_greedy(model, prompt.tolist(), 6)[1]
+    assert tokens_by_uid(events, [0, 1]) == [greedy, greedy]
+    assert all(event.score is None for event in events if event.uid == 0)
+    scored = [event for event in events if event.uid == 1]
+    for event in scored:
+        assert event.score is not None
+        # Greedy: the sampled token leads its own alternatives.
+        assert event.score.top[0] == (event.token, event.score.logprob)
+        assert len(event.score.top) == 3 and event.score.logprob < 0.0

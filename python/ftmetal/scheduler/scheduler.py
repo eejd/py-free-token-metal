@@ -25,7 +25,7 @@ from typing import Literal, NamedTuple
 import mlx.core as mx
 import numpy as np
 
-from ftmetal.core import TOOL_ERROR_CODE, Batch, Req, SamplingParams, host_ints
+from ftmetal.core import TOOL_ERROR_CODE, Batch, Req, SamplingParams, TokenScore, host_ints
 from ftmetal.engine.config import EngineConfig
 from ftmetal.engine.engine import Engine, ForwardOutput
 from ftmetal.engine.sample import BatchSamplingArgs
@@ -81,6 +81,7 @@ class TokenEvent:
     tool_completed: bool = False
     # Set, with finished, when the request failed at this token.
     error: str | None = None
+    score: TokenScore | None = None
 
 
 class ToolGrammarMismatch(ValueError):
@@ -394,6 +395,7 @@ class Scheduler:
                         swa_total_tokens=swa_total_tokens,
                         timings=event.timings,
                         tool_completed=event.tool_completed,
+                        score=event.score,
                     )
                 )
                 if event.finished:
@@ -530,7 +532,13 @@ class Scheduler:
         self.restore_linear_states(batch)
         output = self.engine.forward_batch(batch, sample_args)
         self.table_manager.write_sampled(output.next_tokens, write_ids)
-        mx.async_eval(output.next_tokens, self.table_manager.token_pool, *self.engine.pool_arrays())
+        scores = [] if output.scores is None else output.scores.arrays()
+        mx.async_eval(
+            output.next_tokens,
+            *scores,
+            self.table_manager.token_pool,
+            *self.engine.pool_arrays(),
+        )
         self.decode_manager.filter_reqs(batch.reqs)
         return ForwardData(forward_input, output)
 
@@ -550,13 +558,15 @@ class Scheduler:
             return
         batch = last_data.forward_input.batch
         next_tokens = host_ints(last_data.forward_output.next_tokens)
+        scores = last_data.forward_output.scores
+        by_row = {} if scores is None else scores.by_row()
         # The tokens are on the host from here: the timings' token stamp.
         now = time.perf_counter()
         self.engine.check_healthy()
         events: list[TokenEvent] = []
         new_finished: set[Req] = set()
         with self.cache_manager.lazy_free_region():
-            for req, next_token in zip(batch.reqs, next_tokens):
+            for row, (req, next_token) in enumerate(zip(batch.reqs, next_tokens)):
                 if req.aborted:
                     # Aborted while this step was in flight: the abort popped it from its
                     # manager (no further step launches) and this drain frees it exactly
@@ -609,7 +619,15 @@ class Scheduler:
                 )
                 tool_completed = tool_row is not None and tool_row.completed
                 events.append(
-                    TokenEvent(req.uid, next_token, finished, reason, timings, tool_completed)
+                    TokenEvent(
+                        req.uid,
+                        next_token,
+                        finished,
+                        reason,
+                        timings,
+                        tool_completed,
+                        score=by_row.get(row),
+                    )
                 )
                 if finished:
                     self.decode_manager.remove_req(req)

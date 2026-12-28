@@ -34,6 +34,15 @@ Turn a model's thinking off with `reasoning_effort: "none"` or
 Chat completions take a signed 64-bit `seed`: the same seed and request repeat the sampled
 draws, on the same build and hardware.
 
+#### Token log probabilities
+
+`logprobs: true` on `/v1/chat/completions` scores each token of `content`, with up to
+`top_logprobs` (0 to 20) alternatives. Values come from the model's distribution before
+penalties, grammar and sampling filters. Reasoning, end-of-turn tokens and a token a stop string
+cuts are not scored. With tools, a reasoning parser other than `qwen3` or `glm`, or a tokenizer
+without byte-level decoding, the request is HTTP 400 `unsupported_logprobs`.
+`/v1/completions` does not serve logprobs.
+
 #### Forced tool choice
 
 `tool_choice: "required"` or a named function on `/v1/chat/completions` needs the

@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 
 import mlx.core as mx
 
-from ftmetal.core import Batch, Req, ToolRow
+from ftmetal.core import Batch, Req, TokenScore, ToolRow, host_floats, host_ints
 from ftmetal.env import read_env
 from ftmetal.kernel.sample.sample_tokens import sample_tokens
 
@@ -46,6 +46,37 @@ class BatchSamplingArgs:
     greedy_rows: mx.array | None = None
     # (row, matcher) of every sampled row whose request forces a tool call.
     constrained_rows: list[tuple[int, ToolRow]] = field(default_factory=list)
+    # (row, alternatives) of every sampled row whose request asks for log probabilities.
+    scored_rows: list[tuple[int, int]] = field(default_factory=list)
+
+
+@dataclass
+class RowScores:
+    """The scores of a step's scored rows, on the device: [k] chosen log probabilities and
+    [k, width] most likely ids and log probabilities."""
+
+    rows: list[tuple[int, int]]
+    chosen: mx.array
+    top_ids: mx.array | None = None
+    top_values: mx.array | None = None
+
+    def arrays(self) -> list[mx.array]:
+        if self.top_ids is None or self.top_values is None:
+            return [self.chosen]
+        return [self.chosen, self.top_ids, self.top_values]
+
+    def by_row(self) -> dict[int, TokenScore]:
+        """Batch row -> its score, on the host."""
+        chosen = host_floats(self.chosen)
+        scores: dict[int, TokenScore] = {}
+        for index, (row, top_n) in enumerate(self.rows):
+            top: list[tuple[int, float]] = []
+            if top_n:
+                assert self.top_ids is not None and self.top_values is not None
+                ids = host_ints(self.top_ids[index, :top_n])
+                top = list(zip(ids, host_floats(self.top_values[index, :top_n]), strict=True))
+            scores[row] = TokenScore(logprob=chosen[index], top=top)
+        return scores
 
 
 def apply_top_k(logits: mx.array, top_k: mx.array) -> mx.array:
@@ -87,6 +118,37 @@ class Sampler:
     use_kernel: bool = field(default_factory=sample_kernel_enabled)
 
     def prepare(self, batch: Batch) -> BatchSamplingArgs:
+        args = self.sampling_args(batch)
+        args.scored_rows = [
+            (row, min(req.sampling_params.logprob_top_n, self.vocab_size))
+            for row, req in enumerate(batch.reqs)
+            if req.sampling_params.logprob_top_n is not None and req.can_decode
+        ]
+        return args
+
+    def log_distribution(self, logits: mx.array, args: BatchSamplingArgs) -> mx.array | None:
+        """FP32 log-softmax of the scored rows' logits; taken before sample, which edits them."""
+        if not args.scored_rows:
+            return None
+        rows = logits[mx.array([row for row, _ in args.scored_rows])].astype(mx.float32)
+        return rows - mx.logsumexp(rows, axis=-1, keepdims=True)
+
+    def row_scores(
+        self, logprobs: mx.array, args: BatchSamplingArgs, tokens: mx.array
+    ) -> RowScores:
+        sampled = tokens[mx.array([row for row, _ in args.scored_rows])]
+        chosen = mx.take_along_axis(logprobs, sampled[:, None], axis=-1)[:, 0]
+        scores = RowScores(args.scored_rows, chosen)
+        width = max(top_n for _, top_n in args.scored_rows)
+        if width:
+            ids = mx.argpartition(-logprobs, kth=width - 1, axis=-1)[:, :width]
+            values = mx.take_along_axis(logprobs, ids, axis=-1)
+            order = mx.argsort(-values, axis=-1)
+            scores.top_ids = mx.take_along_axis(ids, order, axis=-1)
+            scores.top_values = mx.take_along_axis(values, order, axis=-1)
+        return scores
+
+    def sampling_args(self, batch: Batch) -> BatchSamplingArgs:
         params = [req.sampling_params for req in batch.reqs]
         penalized_rows: list[tuple[int, Req]] = []
         for row, req in enumerate(batch.reqs):
@@ -215,6 +277,7 @@ class Sampler:
 
 __all__ = [
     "BatchSamplingArgs",
+    "RowScores",
     "Sampler",
     "apply_top_k",
     "apply_top_p",
