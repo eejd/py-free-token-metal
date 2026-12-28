@@ -569,6 +569,13 @@ REFUSED_CASES: list[tuple[str, dict[str, JsonValue], int, str]] = [
         "use tools/tool_choice",
     ),
     ("/v1/chat/completions", {**chat_body(), "logit_bias": {"1": 1.0}}, 400, "logit_bias is not"),
+    ("/v1/chat/completions", {**chat_body(), "logprobs": True}, 400, "logprobs is not"),
+    (
+        "/v1/chat/completions",
+        {**chat_body(), "logprobs": True, "top_logprobs": 3},
+        400,
+        "logprobs is not",
+    ),
     (
         "/v1/chat/completions",
         {**chat_body(), "response_format": {"type": "json_object"}},

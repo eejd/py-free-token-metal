@@ -100,6 +100,8 @@ class ChatCompletionRequest(BaseModel):
     parallel_tool_calls: bool | None = None
     function_call: Any | None = None
     logit_bias: dict[str, float] | None = None
+    logprobs: bool | None = None
+    top_logprobs: int | None = None
     response_format: dict[str, Any] | None = None
 
     @model_validator(mode="after")
