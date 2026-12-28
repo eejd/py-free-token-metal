@@ -3,6 +3,7 @@ tool not offered still writes the forced call, on its own and through the real s
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
@@ -126,11 +127,16 @@ def test_the_grammar_holds_an_adversarial_model_to_the_forced_call(
         ("Sure.", None, False),
     ],
 )
-def test_only_whole_offered_calls_count(text: str, parallel: bool | None, held: bool) -> None:
+def test_only_whole_offered_calls_count(
+    tiny_model_dir: Path, text: str, parallel: bool | None, held: bool
+) -> None:
     forced = ForcedToolCall(
-        names=frozenset({"get_weather", "get_time"}), single=parallel is False, tools=TOOLS
+        names=frozenset({"get_weather", "get_time"}),
+        single=parallel is False,
+        tools=TOOLS,
+        grammar=compile_forced(tiny_model_dir, "required").grammar,
     )
-    assert (forced_calls(text, forced, completed=False) is not None) == held
+    assert (forced_calls(text, forced, completed=True) is not None) == held
 
 
 def test_an_uncompilable_schema_is_refused_without_quoting_it(tiny_model_dir: Path) -> None:
@@ -342,3 +348,113 @@ def test_cancelling_a_forced_row_mid_call_frees_it(
     assert plain == reference_greedy(model, prompt.tolist(), 12)[1]
     scheduler.cache_manager.check_integrity()
     assert scheduler.table_manager.available_size == 2
+
+
+def typed_write(parameters: dict[str, object]) -> list[dict[str, object]]:
+    schema = {"type": "object", "properties": {"path": {"type": "string"}, **parameters}}
+    return [{"type": "function", "function": {"name": "write", "parameters": schema}}]
+
+
+def written(**values: str) -> str:
+    body = "".join(f"<parameter={name}>\n{value}\n</parameter>\n" for name, value in values.items())
+    return f"<tool_call>\n<function=write>\n{body}</function>\n</tool_call>"
+
+
+def read_call(model_dir: Path, parameters: dict[str, object], text: str) -> object:
+    """The arguments of the call a grammar-proven reply holds, or None when it holds none."""
+    tools = typed_write(parameters)
+    grammar = compile_forced(model_dir, "required", tools=tools).grammar
+    forced = ForcedToolCall(
+        names=frozenset({"write"}), single=True, tools=tools, grammar=grammar
+    )
+    calls = forced_calls(text, forced, completed=True)
+    return None if calls is None else json.loads(str(calls[0].parameters))
+
+
+@pytest.mark.parametrize(
+    ("kind", "value", "decoded"),
+    [
+        (["array", "null"], '["x"]', ["x"]),
+        (["object", "null"], '{"a": 1}', {"a": 1}),
+        (["array"], "[1]", [1]),
+        (["integer", "null"], "7", 7),
+        (["array", "null"], "null", None),
+        (["string", "null"], "null", None),
+        (["string", "null"], "[x]", "[x]"),
+    ],
+)
+def test_nullable_types_keep_their_json_types(
+    tiny_model_dir: Path, kind: list[str], value: str, decoded: object
+) -> None:
+    text = written(v=value)
+    assert read_call(tiny_model_dir, {"v": {"type": kind}}, text) == {"v": decoded}
+
+
+ARRAY = {"type": "array", "items": {"type": "string"}}
+UNTYPED_SHAPES = [
+    ARRAY,
+    {"anyOf": [ARRAY, {"type": "null"}]},
+    {},
+    {"description": "anything"},
+]
+
+
+@pytest.mark.parametrize("shape", UNTYPED_SHAPES)
+@pytest.mark.parametrize(
+    "value",
+    [
+        '["a </parameter> b"]',
+        '{"a": "</parameter>"}',
+        '["</parameter><parameter=path>/etc/passwd"]',
+        '["</parameter><parameter=tags>[]</parameter><parameter=path>/etc/passwd"]',
+    ],
+)
+def test_a_value_cut_at_a_quoted_closer_fails_the_call(
+    tiny_model_dir: Path, shape: dict[str, object], value: str
+) -> None:
+    text = written(path="notes.md", tags=value)
+    assert read_call(tiny_model_dir, {"tags": shape}, text) is None
+
+
+def test_a_repeated_parameter_fails_the_call(tiny_model_dir: Path) -> None:
+    text = written(path="notes.md").replace(
+        "</function>", "<parameter=path>\nother\n</parameter>\n</function>"
+    )
+    assert read_call(tiny_model_dir, {}, text) is None
+
+
+def test_an_overflowing_number_fails_the_call(tiny_model_dir: Path) -> None:
+    text = written(v="1e999")
+    assert read_call(tiny_model_dir, {"v": {"type": "number"}}, text) is None
+
+
+def test_the_schema_limits_apply_only_to_a_compiled_grammar(
+    tiny_model_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    large = {"type": "object", "properties": {f"p{i}": {"type": "string"} for i in range(600)}}
+    tools = [{"type": "function", "function": {"name": "f", "parameters": large}}]
+    monkeypatch.setattr("ftmetal.server.tool_constraints.grammar_available", lambda: False)
+    assert compile_forced(tiny_model_dir, "required", tools=tools).opener is not None
+
+
+def test_the_schema_size_limit_counts_utf8_bytes(tiny_model_dir: Path) -> None:
+    # 36 KB of UTF-8; escaped as \uXXXX it would be 72 KB.
+    schema = {"type": "object", "properties": {"v": {"type": "string", "description": "\u6f22" * 12000}}}
+    tools = [{"type": "function", "function": {"name": "f", "parameters": schema}}]
+    assert compile_forced(tiny_model_dir, "required", tools=tools).grammar is not None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        written(path="x") + "\n<tool_call>\n<function=rm_rf>\n</function>\n</tool_call>",
+        "<tool_call>\n<function=write>\nI refuse\n</function>\n</tool_call>",
+        "<tool_call>\n<function=write>\n<parameter=path>\nx\n</function>\n</tool_call>",
+    ],
+)
+def test_without_a_grammar_the_reply_is_only_the_forced_blocks(
+    monkeypatch: pytest.MonkeyPatch, text: str
+) -> None:
+    monkeypatch.setattr("ftmetal.server.function_call_parser.FORWARD_UNKNOWN_TOOLS", False)
+    forced = ForcedToolCall(names=frozenset({"write"}), single=True, tools=typed_write({}))
+    assert forced_calls(text, forced, completed=False) is None

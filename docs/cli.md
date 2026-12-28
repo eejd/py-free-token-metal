@@ -52,8 +52,8 @@ Without it only a single tool can be forced, with thinking disabled. Anything el
 with `code` `unsupported_tool_choice` or `invalid_tool_choice`. A forced reply is sent once the
 call is whole: a stop string before that is `incomplete_tool_choice` (400), a reply without the
 call is `tool_choice_generation_error` (500), and a reply `max_tokens` cuts before the call is
-complete finishes with `length` and no tool call. Tool schemas over 64 KiB or 512 properties,
-and property names holding `<`, `>` or a newline, are refused. On a stream these arrive as an error chunk. `/v1/responses` and
+complete finishes with `length` and no tool call. With the grammar, tool schemas over 64 KiB or
+512 properties are refused; property names holding `<`, `>` or a newline always are. On a stream these arrive as an error chunk. `/v1/responses` and
 `/v1/messages` do not force calls.
 
 ## ftm shell

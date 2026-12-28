@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -121,26 +122,42 @@ def _dumped_tools(req: ChatCompletionRequest) -> list[dict[str, JsonValue]]:
     return [tool.model_dump(exclude_none=True) for tool in req.tools or []]
 
 
-def schema_refusal(req: ChatCompletionRequest, names: frozenset[str]) -> str | None:
-    """Why the forced tools' parameter schemas cannot be served, or None."""
-    pending: list[JsonValue] = [
-        tool.function.parameters for tool in req.tools or [] if tool.function.name in names
-    ]
-    if len(json.dumps(pending)) > MAX_SCHEMA_BYTES:
-        return f"the forced tools' parameter schemas are larger than {MAX_SCHEMA_BYTES} bytes"
-    properties = 0
+def forced_schemas(req: ChatCompletionRequest, names: frozenset[str]) -> list[JsonValue]:
+    return [tool.function.parameters for tool in req.tools or [] if tool.function.name in names]
+
+
+def schema_nodes(schemas: list[JsonValue]) -> list[dict[str, JsonValue]]:
+    """Every JSON object in the schemas, however deep."""
+    pending: list[JsonValue] = list(schemas)
+    nodes: list[dict[str, JsonValue]] = []
     while pending:
         node = pending.pop()
         if isinstance(node, list):
             pending.extend(node)
         elif isinstance(node, dict):
-            declared = node.get("properties")
-            if isinstance(declared, dict):
-                properties += len(declared)
-                # A name is written between <parameter= and >.
-                if any(c in name for name in declared for c in "<>\n"):
-                    return "a property name holds '<', '>' or a newline"
+            nodes.append(node)
             pending.extend(node.values())
+    return nodes
+
+
+def property_name_refusal(schemas: list[JsonValue]) -> str | None:
+    """A property name is written between <parameter= and >, so it cannot hold these."""
+    for node in schema_nodes(schemas):
+        declared = node.get("properties")
+        if isinstance(declared, dict) and any(c in name for name in declared for c in "<>\n"):
+            return "a property name holds '<', '>' or a newline"
+    return None
+
+
+def grammar_size_refusal(schemas: list[JsonValue]) -> str | None:
+    """Why the schemas are too large to compile a grammar from, or None."""
+    if len(json.dumps(schemas, ensure_ascii=False).encode()) > MAX_SCHEMA_BYTES:
+        return f"the forced tools' parameter schemas are larger than {MAX_SCHEMA_BYTES} bytes"
+    properties = sum(
+        len(declared)
+        for node in schema_nodes(schemas)
+        if isinstance(declared := node.get("properties"), dict)
+    )
     if properties > MAX_SCHEMA_PROPERTIES:
         return f"the forced tools declare more than {MAX_SCHEMA_PROPERTIES} properties"
     return None
@@ -211,7 +228,10 @@ class ForcedToolCompiler:
                 UNSUPPORTED_CODE,
             )
         forced.thinking = thinking
-        refusal = schema_refusal(req, forced.names)
+        schemas = forced_schemas(req, forced.names)
+        refusal = property_name_refusal(schemas)
+        if refusal is None and grammar_available():
+            refusal = grammar_size_refusal(schemas)
         if refusal is not None:
             raise ToolChoiceRefusal(refusal, UNSUPPORTED_CODE, "tools")
         if not grammar_available():
@@ -243,41 +263,65 @@ class ForcedToolCompiler:
             )
 
 
-def decodes_to_schema(arguments: str, parameters: JsonValue) -> bool:
-    """Whether arguments is a whole JSON object whose array and object values are what the
-    schema declares: a value that quotes </parameter> is cut there and stays a string."""
+# A parameter's value that opens a JSON array or object.
+JSON_VALUE_START = re.compile(r"<parameter=[^<>\n]*>\n?(?=[\[{])")
+
+
+def holds_quoted_closer(text: str) -> bool:
+    """Whether an array or object value quotes </parameter>: the parser ends the value there,
+    so what it reads is cut and the rest can pose as further parameters."""
+    decoder = json.JSONDecoder(strict=False)
+    for opening in JSON_VALUE_START.finditer(text):
+        try:
+            _, end = decoder.raw_decode(text, opening.end())
+        except (ValueError, RecursionError):
+            continue
+        if text.find("</parameter>", opening.end(), end) >= 0:
+            return True
+    return False
+
+
+def only_call_blocks(text: str, name: str) -> bool:
+    """Whether text is nothing but whole calls of name, each parameter closed."""
+    parameter = r"<parameter=[^<>\n]+>(?:(?!</parameter>|<parameter=).)*+</parameter>\s*+"
+    block = (
+        rf"<tool_call>\s*+<function={re.escape(name)}>\s*+(?:{parameter})*+"
+        r"</function>\s*+</tool_call>\s*+"
+    )
+    return re.fullmatch(rf"\s*+(?:{block})++", text, re.DOTALL) is not None
+
+
+def parser_tools(forced: ForcedToolCall) -> list[dict[str, JsonValue]]:
+    """The offered tools as the call parser types their values: it reads a plain type, so a
+    nullable or one-element type list is collapsed to its type. A nullable string stays, for
+    the parser to read null as null."""
+    tools = json.loads(json.dumps(forced.tools))
+    for tool in tools:
+        parameters = tool["function"].get("parameters")
+        properties = parameters.get("properties") if isinstance(parameters, dict) else None
+        if not isinstance(properties, dict):
+            continue
+        for schema in properties.values():
+            if isinstance(schema, dict) and isinstance(schema.get("type"), list):
+                kinds = [kind for kind in schema["type"] if kind != "null"]
+                if len(kinds) == 1 and kinds[0] != "string":
+                    schema["type"] = kinds[0]
+    return tools
+
+
+def names_once(arguments: str) -> bool:
+    """Whether arguments is one whole JSON object that names each parameter once."""
     try:
-        values = json.loads(arguments)
+        pairs = json.loads(arguments, object_pairs_hook=list)
     except ValueError:
         return False
-    if not isinstance(values, dict):
-        return False
-    properties = parameters.get("properties") if isinstance(parameters, dict) else None
-    if not isinstance(properties, dict):
-        return True
-    shapes: dict[str, type] = {"array": list, "object": dict, "null": type(None)}
-    for name, value in values.items():
-        schema = properties.get(name)
-        declared = schema.get("type") if isinstance(schema, dict) else None
-        types = [declared] if isinstance(declared, str) else declared
-        if not isinstance(types, list) or not {"array", "object"} & set(map(str, types)):
-            continue
-        if all(str(kind) in shapes for kind in types) and not isinstance(
-            value, tuple(shapes[str(kind)] for kind in types)
-        ):
-            return False
-    return True
+    return len({name for name, _ in pairs}) == len(pairs)
 
 
-def forced_calls(text: str, forced: ForcedToolCall, completed: bool) -> list[ToolCallItem] | None:
-    """The calls text holds when they are the whole forced reply, else None: each closed,
-    offered and counted, nothing but whitespace around them, and with a grammar proven complete
-    by its matcher. The incremental parser reads them: it takes markup inside a value as text."""
-    if forced.grammar is not None and not completed:
-        return None
-    if not text.rstrip().endswith("</tool_call>"):
-        return None
-    parser = FunctionCallParser(list(forced.tools), FORCEABLE_PARSER)
+def read_calls(text: str, forced: ForcedToolCall) -> tuple[list[str], list[str]] | None:
+    """(names, arguments) of the calls in text as the incremental parser reads them: it takes
+    markup inside a string value as text. None when text holds anything else."""
+    parser = FunctionCallParser(parser_tools(forced), FORCEABLE_PARSER)
     segments = parser.parse_stream_events(text)
     while more := parser.parse_stream_events(""):
         segments += more
@@ -296,16 +340,31 @@ def forced_calls(text: str, forced: ForcedToolCall, completed: bool) -> list[Too
     for fragment in parser.finalize_stream():
         arguments[-1] += fragment.parameters
     content += parser.finish_stream()
-    if content.strip() or not names or not set(names) <= forced.names:
+    return None if content.strip() else (names, arguments)
+
+
+def forced_calls(text: str, forced: ForcedToolCall, completed: bool) -> list[ToolCallItem] | None:
+    """The calls text holds when they are the whole forced reply, else None: each closed,
+    offered and counted, nothing but whitespace around them, and with a grammar proven complete
+    by its matcher, without one only blocks of the one forced name."""
+    if forced.grammar is not None:
+        if not completed or not text.rstrip().endswith("</tool_call>"):
+            return None
+    elif len(forced.names) != 1 or not only_call_blocks(text, next(iter(forced.names))):
         return None
-    if forced.single and len(names) != 1:
+    if holds_quoted_closer(text):
         return None
-    schemas: dict[str, JsonValue] = {}
-    for tool in forced.tools:
-        function = tool["function"]
-        assert isinstance(function, dict)
-        schemas[str(function["name"])] = function.get("parameters")
-    if not all(decodes_to_schema(args, schemas[name]) for name, args in zip(names, arguments)):
+    try:
+        read = read_calls(text, forced)
+    except (OverflowError, ValueError):
+        # A value the parser cannot convert, such as 1e999 for a number.
+        return None
+    if read is None:
+        return None
+    names, arguments = read
+    if not names or not set(names) <= forced.names or (forced.single and len(names) != 1):
+        return None
+    if not all(map(names_once, arguments)):
         return None
     return [
         ToolCallItem(tool_index=index, name=name, parameters=args)
