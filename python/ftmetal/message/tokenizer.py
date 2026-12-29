@@ -15,7 +15,7 @@ from typing import Literal
 
 from pydantic import JsonValue
 
-from ftmetal.core import SamplingParams
+from ftmetal.core import SamplingParams, TokenScore
 
 FinishReason = Literal["stop", "length"]
 # A /v1/cache/flush outcome: done, refused (scheduler busy or another flush waiting), the
@@ -50,6 +50,10 @@ class DetokenizeMsg(BaseTokenizerMsg):
     # The scheduler's ReqStats.finish snapshot: on the terminal reply, and on every reply of
     # a timings_per_token request or one with stop strings; None otherwise.
     timings: dict[str, float | int] | None = None
+    # A forced tool call's matcher holds a complete call after next_token.
+    tool_completed: bool = False
+    # next_token's log probabilities, when the request asks for them.
+    score: TokenScore | None = None
 
 
 @dataclass(kw_only=True)
@@ -77,7 +81,7 @@ class TokenizeMsg(BaseTokenizerMsg):
     inline_system_policy: str | None = None
     # Text appended after the generation prompt so the model continues inside a tool call the
     # server has already opened; None for ordinary requests.
-    forced_prefix: str | None = None
+    tool_opener: str | None = None
 
 
 @dataclass(kw_only=True)

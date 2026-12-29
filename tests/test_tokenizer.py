@@ -21,7 +21,7 @@ from PIL import Image
 from tokenizers import AddedToken, Tokenizer, processors
 from transformers import AutoTokenizer
 
-from ftmetal.core import SamplingParams
+from ftmetal.core import SamplingParams, TokenScore
 from ftmetal.inline_system import InlineSystemError, normalize_inline_system
 from ftmetal.message.frontend import UserReply
 from ftmetal.message.tokenizer import DetokenizeMsg, FinishReason, JsonValue, TokenizeMsg
@@ -31,6 +31,7 @@ from ftmetal.mm.processors.qwen_vl import QwenVLMMProcessor
 from ftmetal.models.loader import read_model_config
 from ftmetal.tokenizer import (
     DetokenizeManager,
+    byte_level_alphabet,
     TokenizeManager,
     load_eos_token_ids,
     load_sampling_defaults,
@@ -136,7 +137,7 @@ def tokenize_msg(
     enable_thinking: bool | None = None,
     tools: list[dict[str, JsonValue]] | None = None,
     inline_system_policy: str | None = None,
-    forced_prefix: str | None = None,
+    tool_opener: str | None = None,
 ) -> TokenizeMsg:
     kwargs: dict[str, JsonValue] = {}
     if enable_thinking is not None:
@@ -148,24 +149,24 @@ def tokenize_msg(
         chat_template_kwargs=kwargs,
         tools=tools,
         inline_system_policy=inline_system_policy,
-        forced_prefix=forced_prefix,
+        tool_opener=tool_opener,
     )
 
 
-def test_forced_prefix_ends_the_generation_prompt(tiny_model_dir: Path) -> None:
+def test_tool_opener_ends_the_generation_prompt(tiny_model_dir: Path) -> None:
     manager = TokenizeManager(str(tiny_model_dir))
     messages: list[dict[str, JsonValue]] = [{"role": "user", "content": "hi"}]
     prefix = "<tool_call>\n<function=get_time>\n"
     plain = manager.render_prompt(tokenize_msg(messages))
-    assert manager.render_prompt(tokenize_msg(messages, forced_prefix=prefix)) == plain + prefix
+    assert manager.render_prompt(tokenize_msg(messages, tool_opener=prefix)) == plain + prefix
 
 
-def test_forced_prefix_is_left_out_when_no_generation_is_requested(tiny_model_dir: Path) -> None:
+def test_tool_opener_is_left_out_when_no_generation_is_requested(tiny_model_dir: Path) -> None:
     manager = TokenizeManager(str(tiny_model_dir))
     messages: list[dict[str, JsonValue]] = [{"role": "user", "content": "hi"}]
     prefix = "<tool_call>\n<function=get_time>\n"
     plain = manager.render_prompt(tokenize_msg(messages), add_generation_prompt=False)
-    forced = tokenize_msg(messages, forced_prefix=prefix)
+    forced = tokenize_msg(messages, tool_opener=prefix)
     assert manager.render_prompt(forced, add_generation_prompt=False) == plain
 
 
@@ -510,3 +511,27 @@ def test_real_tokenizer_matches_transformers() -> None:
                 )
                 history_ids = reference.encode(history, add_special_tokens=False)
                 assert user_msg.reuse_len == len(history_ids)
+
+
+def test_invalid_utf8_does_not_shift_the_scores_past_a_stop(tiny_model_dir: Path) -> None:
+    manager = TokenizeManager(str(tiny_model_dir))
+    detokenizer = DetokenizeManager(manager.tokenizer, eos_token_ids=set())
+    detokenizer.add_request(0, ["ree"])
+    alphabet = byte_level_alphabet()
+    char_of = {byte: char for char, byte in alphabet.items()}
+    # A lone UTF-8 lead byte twice: each decodes to one U+FFFD, three bytes of UTF-8.
+    output = b"\xc3 a\xc3 b three"
+    scored: list[bytes] = []
+    text = ""
+    for byte in output:
+        token = manager.tokenizer.token_to_id(char_of[byte])
+        score = TokenScore(logprob=-0.5, top=[])
+        reply = detokenizer.detokenize(
+            DetokenizeMsg(uid=0, next_token=token, finished=False, score=score)
+        )
+        if reply is None:
+            break
+        text += reply.incremental_output
+        scored += [entry.token for entry in reply.scored_tokens]
+    assert text == "\ufffd a\ufffd b th"
+    assert b"".join(scored) == b"\xc3 a\xc3 b th"

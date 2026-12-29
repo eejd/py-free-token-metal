@@ -23,6 +23,7 @@ client writes <bos> into it.
 
 from __future__ import annotations
 
+import codecs
 import json
 import logging
 import threading
@@ -39,7 +40,7 @@ from jinja2.sandbox import ImmutableSandboxedEnvironment
 from pydantic import JsonValue
 from tokenizers import Tokenizer
 
-from ftmetal.core import SamplingParams
+from ftmetal.core import SamplingParams, TokenScore
 from ftmetal.effort import (
     THINKING_OFF_KWARGS,
     EffortProfile,
@@ -57,7 +58,7 @@ from ftmetal.inline_system import (
     probe_inline_system,
 )
 from ftmetal.message.backend import UserMsg
-from ftmetal.message.frontend import UserReply
+from ftmetal.message.frontend import ScoredToken, UserReply
 from ftmetal.message.tokenizer import DetokenizeMsg, TokenizeMsg
 from ftmetal.mm.processor import MMProcessor, find_all
 
@@ -211,12 +212,20 @@ class TokenizeManager:
         # The template's effort and thinking controls, probed on first use.
         self.probed_effort_profile: EffortProfile | None = None
         self.probed_thinking_profile: ThinkingProfile | None = None
+        self.probed_byte_level: bool | None = None
         self.effort_lock = threading.Lock()
         # (requested effort, the gear it was served as) pairs already logged.
         self.logged_effort_maps: set[tuple[str, str | None]] = set()
         # The probed inline system mode per JSON (tools, kwargs), oldest first.
         self.inline_system_lock = threading.Lock()
         self.inline_system_modes: dict[str, str] = {}
+
+    def byte_level(self) -> bool:
+        """is_byte_level of this tokenizer, probed once: it serializes the whole tokenizer,
+        so call it off the event loop."""
+        if self.probed_byte_level is None:
+            self.probed_byte_level = is_byte_level(self.tokenizer)
+        return self.probed_byte_level
 
     def render_prompt(self, msg: TokenizeMsg, add_generation_prompt: bool = True) -> str:
         """The prompt text. A conversation's reasoning_effort is quantized first: every render
@@ -234,8 +243,8 @@ class TokenizeManager:
             mode = self.inline_system_mode(msg.tools, kwargs) if policy == "auto" else policy
             messages = normalize_inline_system(messages, mode)
         text = self.render_template(messages, msg.tools, kwargs, add_generation_prompt)
-        if add_generation_prompt and msg.forced_prefix:
-            return text + msg.forced_prefix
+        if add_generation_prompt and msg.tool_opener:
+            return text + msg.tool_opener
         return text
 
     def inline_system_mode(
@@ -413,6 +422,30 @@ class DecodeStatus:
     surr_offset: int = 0
     # Decoded text not sent yet: a suffix that may still grow into a stop string.
     unsent_str: str = ""
+    # Scored tokens whose characters are not all sent yet. Their bytes are decoded as the
+    # output is, so a token's span counts the same characters as the text, invalid UTF-8 (one
+    # replacement character per broken sequence) included.
+    unsent_tokens: list[ScoredToken] = field(default_factory=list)
+    utf8: codecs.IncrementalDecoder = field(
+        default_factory=lambda: codecs.getincrementaldecoder("utf-8")("replace")
+    )
+    decoded_chars: int = 0
+    sent_chars: int = 0
+
+
+def byte_level_alphabet() -> dict[str, int]:
+    """A byte-level BPE vocabulary's characters -> the bytes they stand for (GPT-2's map)."""
+    printable = [*range(33, 127), *range(161, 173), *range(174, 256)]
+    others = [byte for byte in range(256) if byte not in printable]
+    alphabet = {chr(byte): byte for byte in printable}
+    alphabet.update({chr(256 + index): byte for index, byte in enumerate(others)})
+    return alphabet
+
+
+def is_byte_level(tokenizer: Tokenizer) -> bool:
+    """Whether a token's bytes can be read off the vocabulary, as logprobs need."""
+    decoder = json.loads(tokenizer.to_str())["decoder"]
+    return decoder is not None and decoder["type"] == "ByteLevel"
 
 
 def stop_prefix_holdback(text: str, stop_strs: list[str]) -> int:
@@ -431,6 +464,37 @@ class DetokenizeManager:
         self.tokenizer = tokenizer
         self.eos_token_ids = eos_token_ids
         self.decode_map: dict[int, DecodeStatus] = {}
+        self.alphabet = byte_level_alphabet()
+        self.added_tokens = {
+            token_id: token.content.encode()
+            for token_id, token in tokenizer.get_added_tokens_decoder().items()
+        }
+
+    def token_bytes(self, token_id: int) -> bytes:
+        added = self.added_tokens.get(token_id)
+        if added is not None:
+            return added
+        piece = self.tokenizer.id_to_token(token_id)
+        # A logit past the vocabulary stands for no bytes.
+        return b"" if piece is None else bytes(self.alphabet[char] for char in piece)
+
+    def scored_token(self, token_id: int, status: DecodeStatus, score: TokenScore) -> ScoredToken:
+        token = self.token_bytes(token_id)
+        start = status.decoded_chars
+        was_pending = bool(status.utf8.getstate()[0])
+        decoded = status.utf8.decode(token)
+        status.decoded_chars += len(decoded)
+        # A token that cannot continue an earlier one's partial character breaks it: the
+        # replacement character is the earlier token's, not this one's.
+        if was_pending and decoded.startswith(REPLACEMENT_CHARACTER) and token[0] & 0xC0 != 0x80:
+            start += 1
+        return ScoredToken(
+            start=start,
+            end=status.decoded_chars + bool(status.utf8.getstate()[0]),
+            token=token,
+            logprob=score.logprob,
+            top=[(self.token_bytes(other), logprob) for other, logprob in score.top],
+        )
 
     def add_request(self, uid: int, stop_strs: list[str]) -> None:
         self.decode_map[uid] = DecodeStatus(stop_strs=stop_strs)
@@ -445,6 +509,10 @@ class DetokenizeManager:
             return None
         if not (msg.finished and msg.next_token in self.eos_token_ids):
             status.decoded_ids.append(msg.next_token)
+            if msg.score is not None:
+                status.unsent_tokens.append(
+                    self.scored_token(msg.next_token, status, msg.score)
+                )
         surr_text = self.tokenizer.decode(
             status.decoded_ids[status.surr_offset : status.read_offset], skip_special_tokens=False
         )
@@ -472,6 +540,17 @@ class DetokenizeManager:
             emit_end = len(text) - stop_prefix_holdback(text, status.stop_strs)
             matched_stop, finish_reason = None, None
         status.unsent_str = text[emit_end:]
+        # A token a stop string cuts is never completed, so it is never scored.
+        status.sent_chars += emit_end
+        sent = 0
+        for scored in status.unsent_tokens:
+            if scored.end > status.sent_chars:
+                break
+            sent += 1
+        scored_tokens, status.unsent_tokens = (
+            status.unsent_tokens[:sent],
+            status.unsent_tokens[sent:],
+        )
         if finished:
             self.decode_map.pop(msg.uid)
         return UserReply(
@@ -488,6 +567,8 @@ class DetokenizeManager:
             swa_used_tokens=msg.swa_used_tokens,
             swa_total_tokens=msg.swa_total_tokens,
             timings=msg.timings,
+            tool_completed=msg.tool_completed,
+            scored_tokens=scored_tokens,
         )
 
 

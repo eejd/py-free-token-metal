@@ -15,7 +15,7 @@ array, clamped to each request's keys, that the attention backends translate.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Literal, Protocol
 
 import mlx.core as mx
 import numpy as np
@@ -29,6 +29,49 @@ from ftmetal.mm.item import MMGatherRow, MMItem
 
 # A locked prefix-cache match, of the cache type's own handle.
 CacheHandle = RadixCacheHandle | HybridCacheHandle | SWACacheHandle
+
+# The error code of a forced tool call the server failed to produce.
+TOOL_ERROR_CODE = "tool_choice_generation_error"
+
+
+class ToolRow(Protocol):
+    """One request's matcher over the tokens sampled for its forced tool call."""
+
+    @property
+    def completed(self) -> bool:
+        """The tokens so far hold a complete call, so the model may stop."""
+        ...
+
+    @property
+    def terminated(self) -> bool:
+        """A stop token closed the matcher: no token may follow."""
+        ...
+
+    def mask(self, logits: mx.array) -> mx.array:
+        """logits [vocab] with every token the grammar forbids next at -inf."""
+        ...
+
+    def accept(self, token: int) -> bool:
+        """Advance by one sampled token; False when the grammar forbids it."""
+        ...
+
+
+class ToolGrammar(Protocol):
+    """A forced tool call's compiled grammar."""
+
+    vocab_size: int
+
+    def new_row(self) -> ToolRow: ...
+
+
+@dataclass(kw_only=True)
+class TokenScore:
+    """A sampled token's log probability under the model's own distribution, before
+    penalties, grammar and sampling filters, and the request's most likely alternatives."""
+
+    logprob: float
+    # (token id, log probability), most likely first.
+    top: list[tuple[int, float]]
 
 
 @dataclass
@@ -44,6 +87,13 @@ class SamplingParams:
     # The ReqStats snapshot rides every reply, not only the terminal one; the API layer has
     # already ANDed the request's timings_per_token with --enable-timings-report.
     timings_per_token: bool = False
+    # The request's signed int64 seed: its temperature draws come from the Req's own key
+    # sequence instead of MLX's global one. None: unseeded.
+    seed: int | None = None
+    # Constrains the sampled tokens to the request's forced tool call; None: unconstrained.
+    tool_grammar: ToolGrammar | None = None
+    # Alternatives to score with each sampled token (0: the token alone); None: no scores.
+    logprob_top_n: int | None = None
 
     @property
     def is_greedy(self) -> bool:
@@ -126,6 +176,12 @@ class Req:
     # int32 [vocab] counts of the sampled tokens, made by the sampler on the request's first
     # penalized step; None while it has no presence or frequency penalty.
     output_token_counts: mx.array | None = None
+    # The seeded request's next sampler key, made at its first sampled step and split once
+    # per step dispatched; None while the request has no seed or samples greedily.
+    sampling_key: mx.array | None = None
+    # The matcher of sampling_params.tool_grammar, made at the first sampled step; None while
+    # the request has no tool grammar.
+    tool_row: ToolRow | None = None
 
     def __post_init__(self) -> None:
         self.input_ids = np.asarray(self.input_ids, dtype=np.int32)
@@ -255,6 +311,10 @@ __all__ = [
     "Req",
     "ReqStats",
     "SamplingParams",
+    "TOOL_ERROR_CODE",
+    "ToolGrammar",
+    "TokenScore",
+    "ToolRow",
     "host_floats",
     "host_ints",
 ]

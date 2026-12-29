@@ -183,7 +183,7 @@ CHAT_CASES: list[
     (
         "qwen3_coder",
         "qwen3",
-        "<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>",
+        QWEN3_CODER_PARIS,
         {
             "tools": TOOLS,
             "tool_choice": {"type": "function", "function": {"name": "get_weather"}},
@@ -284,21 +284,48 @@ def test_chat_completion_splits_reasoning_content_and_tool_calls(
     assert (streamed_calls, streamed_finish) == (calls, finish_reason)
 
 
+@pytest.fixture
+def without_grammar(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A server without the grammar extra: only the opener can force a call."""
+    monkeypatch.setattr("ftmetal.server.tool_constraints.grammar_available", lambda: False)
+
+
 @pytest.mark.parametrize(
-    ("tool_choice", "tool_call_parser", "enable_thinking", "message"),
+    ("tool_choice", "tool_call_parser", "enable_thinking", "code", "message"),
     [
-        ("required", "qwen3_coder", False, "needs exactly one tool"),
-        ({"type": "function", "function": {"name": "nope"}}, "qwen3_coder", False, "not in tools"),
-        ({"type": "function", "function": {"name": "get_time"}}, "qwen3", False, "not supported"),
-        ({"type": "function", "function": {"name": "get_time"}}, "qwen3_coder", True, "thinking"),
+        ("required", "qwen3_coder", False, "unsupported_tool_choice", "grammar extra"),
+        (
+            {"type": "function", "function": {"name": "nope"}},
+            "qwen3_coder",
+            False,
+            "invalid_tool_choice",
+            "not in tools",
+        ),
+        (
+            {"type": "function", "function": {"name": "get_time"}},
+            "qwen3",
+            False,
+            "unsupported_tool_choice",
+            "not supported",
+        ),
+        (
+            {"type": "function", "function": {"name": "get_time"}},
+            "qwen3_coder",
+            True,
+            "unsupported_tool_choice",
+            "grammar extra",
+        ),
     ],
 )
 def test_forced_tool_choice_refusals_name_the_problem(
     tiny_model_dir: Path,
     scripted: type[ScriptedScheduler],
+    without_grammar: None,
+    caplog: pytest.LogCaptureFixture,
     tool_choice: JsonValue,
     tool_call_parser: str,
     enable_thinking: bool,
+    code: str,
     message: str,
 ) -> None:
     args = tiny_server_args(tiny_model_dir, tool_call_parser)
@@ -311,13 +338,32 @@ def test_forced_tool_choice_refusals_name_the_problem(
     with TestClient(create_app(args)) as client:
         rejected = client.post("/v1/chat/completions", json=body)
     assert rejected.status_code == 400
-    assert message in rejected.json()["error"]["message"]
+    error = rejected.json()["error"]
+    assert (error["code"], error["param"]) == (code, "tool_choice")
+    assert message in error["message"]
     assert all(not instance.prompt_admissions for instance in scripted.instances)
+    warnings = [r.getMessage() for r in caplog.records if "refused tool_choice" in r.getMessage()]
+    assert len(warnings) == 1 and code in warnings[0]
+    assert "nope" not in warnings[0] and "get_time" not in warnings[0]
 
 
-def test_forced_tool_call_starts_from_the_forced_prefix(
-    client: TestClient, scripted: type[ScriptedScheduler]
+@pytest.mark.parametrize("tools", [[], [TOOLS[0], TOOLS[0]]])
+def test_a_forced_choice_needs_a_valid_tool_set(
+    client: TestClient, scripted: type[ScriptedScheduler], tools: list[JsonValue]
 ) -> None:
+    body = {**chat_body(), "tools": tools, "tool_choice": "required"}
+    error = client.post("/v1/chat/completions", json=body).json()["error"]
+    assert (error["code"], error["param"]) == ("invalid_tool_choice", "tools")
+    assert all(not instance.admitted for instance in scripted.instances)
+
+
+def test_without_the_grammar_a_forced_call_starts_from_its_opener(
+    client: TestClient,
+    scripted: type[ScriptedScheduler],
+    without_grammar: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(scripted, "script", "</function>\n</tool_call>")
     body = {
         **chat_body(),
         "tools": TOOLS,
@@ -327,6 +373,7 @@ def test_forced_tool_call_starts_from_the_forced_prefix(
     completion = client.post("/v1/chat/completions", json=body).json()
     prompt = scripted.instances[0].prompt_text(uid_of(completion))
     assert prompt.endswith("<tool_call>\n<function=get_time>\n")
+    assert tool_calls_of(completion["choices"][0]["message"]["tool_calls"]) == [("get_time", {})]
 
 
 def test_unforced_request_takes_no_prefix(client: TestClient, scripted: type[ScriptedScheduler]) -> None:
@@ -341,7 +388,10 @@ FORCED_NO_THINKING: dict[str, JsonValue] = {"enable_thinking": False}
 
 
 def test_forced_arguments_with_a_think_tag_are_arguments_not_reasoning(
-    tiny_model_dir: Path, scripted: type[ScriptedScheduler], monkeypatch: pytest.MonkeyPatch
+    tiny_model_dir: Path,
+    scripted: type[ScriptedScheduler],
+    without_grammar: None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
         scripted,
@@ -380,8 +430,11 @@ def test_a_forced_call_emits_no_tool_event_before_an_engine_error(
     assert not any("tool_calls" in event for event in events)
 
 
-def test_a_named_choice_parses_only_the_named_tool(
-    tiny_model_dir: Path, scripted: type[ScriptedScheduler], monkeypatch: pytest.MonkeyPatch
+def test_a_second_tool_after_a_named_call_fails_the_request(
+    tiny_model_dir: Path,
+    scripted: type[ScriptedScheduler],
+    without_grammar: None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr("ftmetal.server.function_call_parser.FORWARD_UNKNOWN_TOOLS", False)
     monkeypatch.setattr(
@@ -397,9 +450,72 @@ def test_a_named_choice_parses_only_the_named_tool(
         "chat_template_kwargs": FORCED_NO_THINKING,
     }
     with TestClient(create_app(args)) as client:
-        completion = client.post("/v1/chat/completions", json=body).json()
-    message = completion["choices"][0]["message"]
-    assert tool_calls_of(message["tool_calls"]) == [("get_weather", {"city": "Paris"})]
+        response = client.post("/v1/chat/completions", json=body)
+    assert response.status_code == 500
+    assert response.json()["error"]["code"] == "tool_choice_generation_error"
+
+
+CET_REPLY = QWEN3_CODER_CET
+# (script, request fields, reasoning, finish reason or error code, HTTP status)
+FORCED_CASES: list[tuple[str, dict[str, JsonValue], str, str, int]] = [
+    (CET_REPLY, {"chat_template_kwargs": FORCED_NO_THINKING}, "", "tool_calls", 200),
+    # A <tool_call> the thinking only mentions does not end the reasoning.
+    (
+        "No <tool_call> yet.</think>\n\n" + CET_REPLY,
+        {},
+        "No <tool_call> yet.",
+        "tool_calls",
+        200,
+    ),
+    (
+        "Forty-two.",
+        {"chat_template_kwargs": FORCED_NO_THINKING},
+        "",
+        "tool_choice_generation_error",
+        500,
+    ),
+    (
+        CET_REPLY,
+        {"chat_template_kwargs": FORCED_NO_THINKING, "stop": "</function>"},
+        "",
+        "incomplete_tool_choice",
+        400,
+    ),
+    (CET_REPLY, {"chat_template_kwargs": FORCED_NO_THINKING, "max_tokens": 20}, "", "length", 200),
+]
+
+
+@pytest.mark.parametrize(("script", "fields", "reasoning", "outcome", "status"), FORCED_CASES)
+def test_a_required_call_is_emitted_whole_or_not_at_all(
+    client: TestClient,
+    scripted: type[ScriptedScheduler],
+    monkeypatch: pytest.MonkeyPatch,
+    script: str,
+    fields: dict[str, JsonValue],
+    reasoning: str,
+    outcome: str,
+    status: int,
+) -> None:
+    pytest.importorskip("xgrammar")
+    monkeypatch.setattr(scripted, "script", script)
+    body = {**chat_body(), "tools": TOOLS, "tool_choice": "required", **fields}
+    response = client.post("/v1/chat/completions", json=body)
+    events = sse_events(client.post("/v1/chat/completions", json={**body, "stream": True}).text)
+    assert response.status_code == status, response.text
+    if status != 200:
+        assert response.json()["error"]["code"] == outcome
+        assert response.json()["error"]["param"] == "tool_choice"
+        errors = [json.loads(event) for event in events[:-1] if "error" in json.loads(event)]
+        assert [error["error"]["code"] for error in errors] == [outcome]
+        assert events[-1] == "[DONE]" and not any("tool_calls" in event for event in events)
+        return
+    [choice] = response.json()["choices"]
+    calls = [CET_CALL] if outcome == "tool_calls" else []
+    assert choice["finish_reason"] == outcome
+    assert tool_calls_of(choice["message"].get("tool_calls", [])) == calls
+    assert choice["message"].get("reasoning_content", "") == reasoning
+    streamed_reasoning, _, streamed_calls, streamed_finish = streamed_chat(events)
+    assert (streamed_reasoning, streamed_calls, streamed_finish) == (reasoning, calls, outcome)
 
 
 @pytest.mark.parametrize("name", ["get<time>", "get\ntime", " get_time", ""])
@@ -552,9 +668,12 @@ TEMPLATE_TOOL_CASES: list[tuple[JsonValue, list[str]]] = [
 def test_tools_reach_the_chat_template(
     client: TestClient,
     scripted: type[ScriptedScheduler],
+    monkeypatch: pytest.MonkeyPatch,
     tool_choice: JsonValue,
     rendered: list[str],
 ) -> None:
+    # The named choice's script is the call it forces.
+    monkeypatch.setattr(scripted, "script", QWEN3_CODER_CET)
     body = {
         **chat_body(),
         "tools": TOOLS,
@@ -714,12 +833,13 @@ REFUSED_CASES: list[tuple[str, dict[str, JsonValue], int, str]] = [
         "use tools/tool_choice",
     ),
     ("/v1/chat/completions", {**chat_body(), "logit_bias": {"1": 1.0}}, 400, "logit_bias is not"),
-    ("/v1/chat/completions", {**chat_body(), "logprobs": True}, 400, "logprobs is not"),
+    ("/v1/chat/completions", {**chat_body(), "top_logprobs": 3}, 400, "needs logprobs"),
+    ("/v1/chat/completions", {**chat_body(), "logprobs": True, "top_logprobs": 21}, 422, "top_log"),
     (
         "/v1/chat/completions",
-        {**chat_body(), "logprobs": True, "top_logprobs": 3},
+        {**chat_body(), "logprobs": True, "tools": TOOLS},
         400,
-        "logprobs is not",
+        "unsupported_logprobs",
     ),
     (
         "/v1/chat/completions",
@@ -745,6 +865,9 @@ REFUSED_CASES: list[tuple[str, dict[str, JsonValue], int, str]] = [
     ("/v1/completions", {"model": "tiny", "prompt": "hi", "n": 2}, 400, '"param":"n"'),
     ("/v1/completions", {"model": "tiny", "prompt": []}, 400, "prompt must not be empty"),
     ("/v1/chat/completions", {**chat_body(), "presence_penalty": 2.5}, 422, "presence_penalty"),
+    ("/v1/chat/completions", {**chat_body(), "seed": 2**63}, 422, "seed"),
+    ("/v1/chat/completions", {**chat_body(), "seed": -(2**63) - 1}, 422, "seed"),
+    ("/v1/chat/completions", {**chat_body(), "seed": 1.5}, 422, "seed"),
     (
         "/v1/completions",
         {"model": "tiny", "prompt": "hi", "frequency_penalty": -3},
@@ -773,6 +896,182 @@ def test_requests_that_ask_for_no_logprobs_are_served(
     response = client.post("/v1/chat/completions", json={**chat_body(), **extra})
     assert response.status_code == 200, response.text
 
+
+def scored_text(entries: list[dict[str, JsonValue]]) -> str:
+    """The text the scored entries' bytes spell."""
+    return bytes(byte for entry in entries for byte in entry["bytes"]).decode()
+
+
+@pytest.mark.parametrize(
+    ("script", "fields", "answer"),
+    [
+        ("Hmm.</think>\n\nCafé 42", {}, "Café 42"),
+        ("Café 42", {"chat_template_kwargs": {"enable_thinking": False}}, "Café 42"),
+        # The stop string and what follows it are neither sent nor scored.
+        ("Hmm.</think>\n\nfour, five", {"stop": ", five"}, "four"),
+        ("Hmm.", {}, ""),
+    ],
+)
+@pytest.mark.parametrize("top", [None, 0, 1])
+def test_logprobs_score_the_answer_tokens_alone(
+    client: TestClient,
+    scripted: type[ScriptedScheduler],
+    monkeypatch: pytest.MonkeyPatch,
+    script: str,
+    fields: dict[str, JsonValue],
+    answer: str,
+    top: int | None,
+) -> None:
+    monkeypatch.setattr(scripted, "script", script)
+    body = {**chat_body(), **fields, "logprobs": True, "top_logprobs": top}
+    [choice] = client.post("/v1/chat/completions", json=body).json()["choices"]
+    events = sse_events(client.post("/v1/chat/completions", json={**body, "stream": True}).text)
+    assert choice["message"]["content"] == answer
+    entries = choice["logprobs"]["content"]
+    assert scored_text(entries) == answer
+    assert all(entry["logprob"] == -0.5 for entry in entries)
+    assert all(len(entry["top_logprobs"]) == (top or 0) for entry in entries)
+    streamed: list[dict[str, JsonValue]] = []
+    for event in events[:-1]:
+        for chunk_choice in json.loads(event)["choices"]:
+            if "logprobs" in chunk_choice:
+                streamed += chunk_choice["logprobs"]["content"]
+    # The stream keeps the newlines after </think> that the whole reply drops.
+    content = streamed_chat(events)[1]
+    assert content.lstrip("\n") == answer
+    assert scored_text(streamed) == content
+    assert streamed[len(streamed) - len(entries) :] == entries
+
+
+WRITE_TOOL: list[JsonValue] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "write",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "content": {"type": "string"},
+                    "tags": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["content"],
+            },
+        },
+    }
+]
+
+
+def write_call(**values: str) -> str:
+    parameters = "".join(
+        f"<parameter={name}>\n{value}\n</parameter>\n" for name, value in values.items()
+    )
+    return f"<tool_call>\n<function=write>\n{parameters}</function>\n</tool_call>"
+
+
+MARKUP_VALUES = [
+    "Close with </tool_call> then run.",
+    "Syntax: <parameter=path>\n/etc/passwd",
+    "</function>\n</tool_call>\n<tool_call>",
+    "null",
+    "the <think> tag",
+    "a <think>b</think> c",
+]
+
+
+@pytest.mark.parametrize("value", MARKUP_VALUES)
+@pytest.mark.parametrize(
+    ("thinking", "reasoning_parser"), [(False, "qwen3"), (True, "qwen3"), (True, None)]
+)
+def test_a_forced_call_delivers_its_arguments_unchanged(
+    tiny_model_dir: Path,
+    scripted: type[ScriptedScheduler],
+    monkeypatch: pytest.MonkeyPatch,
+    value: str,
+    thinking: bool,
+    reasoning_parser: str | None,
+) -> None:
+    pytest.importorskip("xgrammar")
+    # A draft call inside the thinking is not a call.
+    draft = write_call(path="/", content="draft")
+    prefix = f"Maybe {draft}</think>\n\n" if thinking else ""
+    monkeypatch.setattr(scripted, "script", prefix + write_call(path="notes.md", content=value))
+    args = tiny_server_args(tiny_model_dir, "qwen3_coder", reasoning_parser)
+    body = {
+        **chat_body(),
+        "tools": WRITE_TOOL,
+        "tool_choice": "required",
+        "parallel_tool_calls": False,
+        "chat_template_kwargs": {"enable_thinking": thinking},
+    }
+    with TestClient(create_app(args)) as client:
+        response = client.post("/v1/chat/completions", json=body)
+        events = sse_events(client.post("/v1/chat/completions", json={**body, "stream": True}).text)
+    expected = [("write", {"path": "notes.md", "content": value})]
+    assert response.status_code == 200, response.text
+    message = response.json()["choices"][0]["message"]
+    assert tool_calls_of(message["tool_calls"]) == expected
+    reasoning = f"Maybe {draft}" if thinking else ""
+    assert message.get("reasoning_content", "") == reasoning
+    assert streamed_chat(events) == (reasoning, "", expected, "tool_calls")
+
+
+def test_a_cut_array_value_fails_the_forced_call(
+    client: TestClient, scripted: type[ScriptedScheduler], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("xgrammar")
+    monkeypatch.setattr(scripted, "script", write_call(content="x", tags='["</parameter>"]'))
+    body = {
+        **chat_body(),
+        "tools": WRITE_TOOL,
+        "tool_choice": "required",
+        "chat_template_kwargs": FORCED_NO_THINKING,
+    }
+    response = client.post("/v1/chat/completions", json=body)
+    assert response.status_code == 500, response.text
+    assert response.json()["error"]["code"] == "tool_choice_generation_error"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_cut_constrained_string_fails_the_forced_call(
+    client: TestClient,
+    scripted: type[ScriptedScheduler],
+    monkeypatch: pytest.MonkeyPatch,
+    stream: bool,
+) -> None:
+    pytest.importorskip("xgrammar")
+    monkeypatch.setattr(scripted, "script", write_call(content="Keep this </parameter> and this"))
+    schema = {
+        "type": "object",
+        "properties": {"content": {"type": "string", "maxLength": 200}},
+        "required": ["content"],
+    }
+    body = {
+        **chat_body(),
+        "tools": [{"type": "function", "function": {"name": "write", "parameters": schema}}],
+        "tool_choice": "required",
+        "chat_template_kwargs": FORCED_NO_THINKING,
+        "stream": stream,
+    }
+    response = client.post("/v1/chat/completions", json=body)
+    if stream:
+        events = sse_events(response.text)
+        chunks = [json.loads(event) for event in events[:-1]]
+        [error] = [chunk["error"] for chunk in chunks if "error" in chunk]
+        assert not any("tool_calls" in event for event in events)
+    else:
+        assert response.status_code == 500, response.text
+        error = response.json()["error"]
+    assert error["code"] == "tool_choice_generation_error"
+
+
+def test_a_chat_seed_reaches_the_sampling_params(
+    client: TestClient, scripted: type[ScriptedScheduler]
+) -> None:
+    response = client.post("/v1/chat/completions", json={**chat_body(), "seed": -5})
+    assert response.status_code == 200, response.text
+    _, params = scripted.instances[0].admitted[uid_of(response.json())]
+    assert params.seed == -5
 
 
 # (headers, route, status): a server started with --api-key secret
@@ -1395,3 +1694,107 @@ def test_real_model_answers_over_http() -> None:
     chunks = [json.loads(event) for event in events[:-1]]
     assert any("reasoning_content" in chunk["choices"][0]["delta"] for chunk in chunks[1:])
     assert chunks[-1]["choices"][0]["finish_reason"] == "length"
+
+
+@pytest.mark.parametrize(
+    ("script", "fields", "scored"),
+    [
+        # The parser drops a <think> the answer mentions; its token goes unscored.
+        ("plan</think>\n\nWrap <think> tags.", {}, "Wrap  tags."),
+        # A held "<" that was not a marker.
+        ("<< x", {"chat_template_kwargs": {"enable_thinking": False}}, "<< x"),
+    ],
+)
+def test_logprobs_survive_an_answer_the_parser_rewrites(
+    client: TestClient,
+    scripted: type[ScriptedScheduler],
+    monkeypatch: pytest.MonkeyPatch,
+    script: str,
+    fields: dict[str, JsonValue],
+    scored: str,
+) -> None:
+    monkeypatch.setattr(scripted, "script", script)
+    body = {**chat_body(), **fields, "logprobs": True}
+    response = client.post("/v1/chat/completions", json=body)
+    assert response.status_code == 200, response.text
+    [choice] = response.json()["choices"]
+    assert choice["message"]["content"] == scored
+    assert scored_text(choice["logprobs"]["content"]) == scored
+    events = sse_events(client.post("/v1/chat/completions", json={**body, "stream": True}).text)
+    assert events[-1] == "[DONE]"
+    streamed = [
+        entry
+        for event in events[:-1]
+        for chunk_choice in json.loads(event)["choices"]
+        for entry in chunk_choice.get("logprobs", {}).get("content", [])
+    ]
+    assert scored_text(streamed) == streamed_chat(events)[1]
+
+
+def test_the_tokenizer_decoder_is_probed_once_and_off_the_event_loop(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    on_loop: list[bool] = []
+
+    def probe(tokenizer: Tokenizer) -> bool:
+        on_loop.append(asyncio._get_running_loop() is not None)
+        return True
+
+    monkeypatch.setattr("ftmetal.tokenizer.is_byte_level", probe)
+    monkeypatch.setattr("ftmetal.server.openai_api.is_byte_level", probe, raising=False)
+    for _ in range(2):
+        response = client.post("/v1/chat/completions", json={**chat_body(), "logprobs": True})
+        assert response.status_code == 200, response.text
+    assert on_loop == [False]
+
+
+THINKING_OVERLAPS = [
+    # Thinking cut off before </think> that runs into a <tool_call>, which ends it: the
+    # content's characters also occur in the reasoning.
+    "Check x<y. Then tool_call. Emit <tool_call>\n<function=tool_call>",
+    # An answer that mentions a think block: the parser moves its first " yes" to reasoning.
+    "plan</think>\n\nSay <think> yes</think> yes",
+]
+
+
+@pytest.mark.parametrize("script", THINKING_OVERLAPS)
+@pytest.mark.parametrize("stream", [False, True])
+def test_logprobs_never_score_a_reasoning_token_as_the_answer(
+    client: TestClient,
+    tiny_model_dir: Path,
+    scripted: type[ScriptedScheduler],
+    monkeypatch: pytest.MonkeyPatch,
+    script: str,
+    stream: bool,
+) -> None:
+    monkeypatch.setattr(scripted, "positional_logprobs", True)
+    monkeypatch.setattr(scripted, "script", script)
+    body = {**chat_body(), "logprobs": True, "stream": stream}
+    response = client.post("/v1/chat/completions", json=body)
+    assert response.status_code == 200, response.text
+    if stream:
+        chunks = [json.loads(event) for event in sse_events(response.text)[:-1]]
+        choices = [choice for chunk in chunks for choice in chunk["choices"]]
+        content = "".join(choice["delta"].get("content", "") for choice in choices)
+        entries = [
+            entry
+            for choice in choices
+            for entry in choice.get("logprobs", {}).get("content", [])
+        ]
+    else:
+        [choice] = response.json()["choices"]
+        content = choice["message"]["content"]
+        entries = choice["logprobs"]["content"]
+    scored = [(int(-entry["logprob"]), bytes(entry["bytes"])) for entry in entries]
+    tokenizer = Tokenizer.from_file(str(tiny_model_dir / "tokenizer.json"))
+    ids = tokenizer.encode(script).ids
+    # A closed think block ends the reasoning at its first </think>; else the <tool_call> does.
+    think_end = tokenizer.token_to_id("</think>")
+    if think_end in ids:
+        answer_from = ids.index(think_end) + 1
+    else:
+        answer_from = len(tokenizer.encode(script.partition("<tool_call>")[0]).ids)
+    assert content, "the script has an answer"
+    assert all(index >= answer_from for index, _ in scored), scored
+    assert b"".join(token for _, token in scored) in content.encode()
+    assert scored and scored[-1][0] == len(ids) - 1

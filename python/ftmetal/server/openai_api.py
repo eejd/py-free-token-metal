@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable
@@ -22,6 +23,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from ftmetal.core import SamplingParams
 from ftmetal.effort import EFFORT_SCALE, KNOWN_REASONING_EFFORTS
+from ftmetal.message.frontend import ScoredToken
 from ftmetal.message.tokenizer import TokenizeMsg
 
 from .api_models import (
@@ -52,6 +54,9 @@ from .generation import (
     timings_block,
 )
 from .request_logger import log_request
+from .tool_constraints import ForcedToolCall, ToolChoiceRefusal, forced_tool_call
+
+logger = logging.getLogger(__name__)
 
 #: The wire superset plus "off", DeepSeek's disable synonym that
 #: effort_toggle_kwargs has always honored.
@@ -95,6 +100,8 @@ def chat_request_to_genspec(
             presence_penalty=req.presence_penalty,
             frequency_penalty=req.frequency_penalty,
             timings_per_token=timings_per_token,
+            seed=req.seed,
+            logprob_top_n=(req.top_logprobs or 0) if req.logprobs else None,
         ),
         chat_template_kwargs=ctk,
         template_tools=_tools_for_template(req),
@@ -180,8 +187,8 @@ async def handle_chat_completion(
         )
     if req.logit_bias is not None:
         return create_error_response("logit_bias is not supported")
-    if req.logprobs or req.top_logprobs:
-        return create_error_response("logprobs is not supported", param="logprobs")
+    if req.top_logprobs and not req.logprobs:
+        return create_error_response("top_logprobs needs logprobs: true", param="top_logprobs")
     if _response_format_unsupported(req.response_format):
         return create_error_response(
             "response_format json_object/json_schema is not supported (no constrained decoding)",
@@ -207,6 +214,11 @@ async def handle_chat_completion(
             )
 
     try:
+        forced = forced_tool_call(req)
+    except ToolChoiceRefusal as exc:
+        return _tool_choice_refusal(exc, state)
+
+    try:
         default_max_tokens = (
             getattr(state.config, "max_output_tokens", None) or DEFAULT_MAX_OUTPUT_TOKENS
         )
@@ -225,20 +237,29 @@ async def handle_chat_completion(
     except ValueError as exc:
         return create_error_response(str(exc))
 
-    try:
-        forced_prefix = _forced_tool_prefix(
-            req, spec.chat_template_kwargs, getattr(state.config, "tool_call_parser", "llama3")
-        )
-    except ValueError as exc:
-        return create_error_response(str(exc), param="tool_choice")
-    spec.forced_prefix = forced_prefix
-
-    if req.stream:
-        # Non-stream requests already surface render failures as a clean 400
-        # through GenerationError; only the stream path needs the pre-check.
+    spec.forced_call = forced
+    if req.logprobs:
+        reason = await _unscorable(spec, state)
+        if reason is not None:
+            logger.warning(
+                "refused logprobs on /v1/chat/completions: param=logprobs "
+                "code=unsupported_logprobs: %s",
+                reason,
+            )
+            return create_error_response(
+                f"logprobs is not supported {reason}", param="logprobs", code="unsupported_logprobs"
+            )
+    if req.stream or forced is not None:
+        # Non-stream requests already surface render failures as a clean 400 through
+        # GenerationError; a stream, and a forced call's grammar, need the pre-check.
         err = await prerender_error(spec, state)
         if err is not None:
             return create_error_response(str(err), code=err.code)
+    if forced is not None:
+        try:
+            await _compile_forced_call(forced, req, spec, state)
+        except ToolChoiceRefusal as exc:
+            return _tool_choice_refusal(exc, state)
 
     try:
         uid = await submit_generation(spec, state)
@@ -254,25 +275,33 @@ async def handle_chat_completion(
     try:
         result = await generate_full(uid, spec, state, source="/v1/chat/completions")
     except GenerationError as exc:
-        return create_error_response(str(exc), code=exc.code)
+        return create_error_response(
+            str(exc),
+            status_code=exc.status_code,
+            err_type=exc.error_type,
+            param=exc.param,
+            code=exc.code,
+        )
     message: dict[str, Any] = {"role": "assistant", "content": result.content}
     if result.reasoning:
         message["reasoning_content"] = result.reasoning
     if result.tool_calls:
         message["tool_calls"] = _tool_calls_to_openai(result.tool_calls)
 
+    choice: dict[str, Any] = {
+        "index": 0,
+        "message": message,
+        "finish_reason": result.finish_reason,
+    }
+    if result.logprobs is not None:
+        choice["logprobs"] = _logprobs_block(result.logprobs)
+
     response: dict[str, Any] = {
         "id": f"chatcmpl-{uid}",
         "object": "chat.completion",
         "created": int(time.time()),
         "model": req.model,
-        "choices": [
-            {
-                "index": 0,
-                "message": message,
-                "finish_reason": result.finish_reason,
-            }
-        ],
+        "choices": [choice],
         "usage": _usage(
             result.prompt_tokens,
             result.completion_tokens,
@@ -329,9 +358,10 @@ async def stream_chat_completion_chunks(
         except GenerationError as exc:
             # Request failed before producing output — emit an error chunk + [DONE] so the
             # client gets a terminal signal instead of a stalled stream.
-            yield _sse(
-                {"error": {"message": str(exc), "type": "invalid_request_error", "code": exc.code}}
-            )
+            error = {"message": str(exc), "type": exc.error_type, "code": exc.code}
+            if exc.param is not None:
+                error["param"] = exc.param
+            yield _sse({"error": error})
             break
         if isinstance(ev, ReasoningDelta):
             yield emit(
@@ -342,13 +372,14 @@ async def stream_chat_completion_chunks(
                 )
             )
         elif isinstance(ev, ContentDelta):
-            yield emit(
-                _chat_chunk(
-                    req,
-                    uid,
-                    [{"delta": {"content": ev.text}, "index": 0, "finish_reason": None}],
-                )
-            )
+            choice: dict[str, Any] = {
+                "delta": {"content": ev.text},
+                "index": 0,
+                "finish_reason": None,
+            }
+            if req.logprobs:
+                choice["logprobs"] = _logprobs_block(ev.logprobs)
+            yield emit(_chat_chunk(req, uid, [choice]))
         elif isinstance(ev, ToolCallStart):
             open_tool = {
                 "index": tool_calls_sent,
@@ -721,45 +752,77 @@ def _should_parse_tools(req: ChatCompletionRequest) -> bool:
     return bool(req.tools) and req.tool_choice != "none"
 
 
-# Tool-call formats whose opener the server can append to the prompt. The opener fixes the
-# called name before the model writes a token, so the name is limited to the offered tools.
-_FORCEABLE_TOOL_PARSERS = frozenset({"qwen3_coder"})
+# The reasoning parsers whose content is a verbatim slice of the output, so each content
+# token keeps its score.
+_SCORABLE_REASONING_PARSERS = frozenset({None, "", "qwen3", "glm"})
 
 
-def _forced_tool_prefix(
-    req: ChatCompletionRequest, chat_template_kwargs: dict[str, Any], tool_call_parser: str
-) -> str | None:
-    """The opener that forces a call to the tool ``tool_choice`` selects, or None when
-    ``tool_choice`` forces nothing. Raises ValueError (an HTTP 400) for a forced call the
-    server cannot guarantee."""
-    choice = req.tool_choice
-    if choice is None or choice in ("auto", "none"):
-        return None
-    offered = [tool.function.name for tool in req.tools or []]
-    if isinstance(choice, ToolChoiceObject):
-        name = choice.function.name
-        if name not in offered:
-            raise ValueError(f"tool_choice names {name!r}, which is not in tools")
-    elif len(offered) == 1:  # "required" with one tool
-        name = offered[0]
-    else:
-        raise ValueError(
-            "tool_choice 'required' needs exactly one tool; name the tool in tool_choice"
+async def _unscorable(spec: GenSpec, state: Any) -> str | None:
+    """Why the request's content tokens cannot be scored, or None when they can."""
+    if spec.parse_tools:
+        return "with tools"
+    if getattr(state.config, "reasoning_parser", None) not in _SCORABLE_REASONING_PARSERS:
+        return "with this model's reasoning parser"
+    manager = await asyncio.to_thread(state.frontend_tokenizer)
+    if not await asyncio.to_thread(manager.byte_level):
+        return "with this model's tokenizer"
+    return None
+
+
+def _logprobs_block(tokens: list[ScoredToken]) -> dict[str, Any]:
+    def entry(token: bytes, logprob: float) -> dict[str, Any]:
+        # A token can hold part of a character: its bytes stay exact.
+        return {
+            "token": token.decode("utf-8", errors="replace"),
+            "logprob": logprob,
+            "bytes": list(token),
+        }
+
+    return {
+        "content": [
+            entry(t.token, t.logprob) | {"top_logprobs": [entry(*other) for other in t.top]}
+            for t in tokens
+        ],
+        "refusal": None,
+    }
+
+
+def _tool_choice_refusal(exc: ToolChoiceRefusal, state: Any) -> JSONResponse:
+    # The message can quote the request's tool names, so the log carries none of it.
+    logger.warning(
+        "refused tool_choice on /v1/chat/completions: param=%s code=%s tool_call_parser=%s",
+        exc.param,
+        exc.code,
+        getattr(state.config, "tool_call_parser", "llama3"),
+    )
+    return create_error_response(str(exc), param=exc.param, code=exc.code)
+
+
+async def _compile_forced_call(
+    forced: ForcedToolCall, req: ChatCompletionRequest, spec: GenSpec, state: Any
+) -> None:
+    """Give the request the grammar, or the opener, that holds the model to its forced call."""
+    msg = TokenizeMsg(
+        uid=0,
+        text=spec.messages,
+        sampling_params=spec.sampling_params,
+        chat_template_kwargs=spec.chat_template_kwargs,
+        tools=spec.template_tools,
+        inline_system_policy=spec.inline_system_policy,
+    )
+
+    def build() -> None:
+        state.forced_tools.compile(
+            forced,
+            req,
+            msg,
+            state.frontend_tokenizer(),
+            state.config.model_path,
+            getattr(state.config, "tool_call_parser", "llama3"),
         )
-    if not name or name != name.strip() or any(c in name for c in "<>\n"):
-        # The name is written into the prompt between <function= and >, so it must not
-        # carry a tag delimiter, a newline, or padding the parser would strip.
-        raise ValueError(
-            f"tool name {name!r} cannot be forced: it must be non-empty, with no '<', '>', "
-            "newline or surrounding whitespace"
-        )
-    if tool_call_parser not in _FORCEABLE_TOOL_PARSERS:
-        raise ValueError(
-            f"tool_choice forcing is not supported for tool_call_parser {tool_call_parser!r}"
-        )
-    if chat_template_kwargs.get("enable_thinking") is not False:
-        raise ValueError("tool_choice forcing needs thinking disabled (enable_thinking=false)")
-    return f"<tool_call>\n<function={name}>\n"
+
+    await asyncio.to_thread(build)
+    spec.sampling_params.tool_grammar = forced.grammar
 
 
 def _tool_calls_to_openai(calls: list[ToolCallItem]) -> list[dict[str, Any]]:

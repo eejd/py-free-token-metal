@@ -53,7 +53,7 @@ from ftmetal.engine.cache_budget import (
 )
 from ftmetal.engine.config import EngineConfig
 from ftmetal.engine.graph import GraphRunner, determine_graph_bs
-from ftmetal.engine.sample import BatchSamplingArgs, Sampler
+from ftmetal.engine.sample import BatchSamplingArgs, RowScores, Sampler
 from ftmetal.kvcache import create_pools, pool_arrays, pool_costs
 from ftmetal.kvcache.base import PoolCost
 from ftmetal.layers.moe import OffloadMoELayer
@@ -105,6 +105,8 @@ def page_table_width(max_seq_len: int, page_size: int) -> int:
 
 class ForwardOutput(NamedTuple):
     next_tokens: mx.array
+    # None when no row of the step asks for log probabilities.
+    scores: RowScores | None = None
 
 
 def resolve_moe_strategy(
@@ -627,7 +629,11 @@ class Engine:
             logits = self.model.forward(batch)[: batch.size]
         for req in batch.reqs:
             req.complete_one()
-        return ForwardOutput(self.sampler.sample(logits, args))
+        logprobs = self.sampler.log_distribution(logits, args)
+        tokens = self.sampler.sample(logits, args)
+        if logprobs is None:
+            return ForwardOutput(tokens)
+        return ForwardOutput(tokens, self.sampler.row_scores(logprobs, args, tokens))
 
     def check_healthy(self) -> None:
         """Raise the offload cache's or the model's lookup service's first failure (FreeToken

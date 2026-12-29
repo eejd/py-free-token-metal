@@ -54,5 +54,7 @@ def tiny_model_dir(tmp_path: Path) -> Path:
         "top_p": 0.95,
     }
     (model_dir / "generation_config.json").write_text(json.dumps(generation_config))
+    # The logit width a forced tool call's grammar is compiled for.
+    (model_dir / "config.json").write_text(json.dumps({"vocab_size": tokenizer.get_vocab_size()}))
     (model_dir / "tokenizer_config.json").write_text(json.dumps({"eos_token": "<|im_end|>"}))
     return model_dir
